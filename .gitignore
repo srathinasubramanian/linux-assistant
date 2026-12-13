@@ -1,0 +1,27 @@
+# Secrets: never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local environment and downloaded models
+.venv/
+venv/
+models/
+
+# Python build output
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Editor / tool state
+.claude/
+.vscode/
+.idea/
+*.swp
+
+# Internal working notes
+CLAUDE-CODE-HANDOFF.md

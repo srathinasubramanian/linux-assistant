@@ -1,0 +1,43 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m venv .venv && .venv/bin/pip install -e .
+      - run: .venv/bin/python -m unittest discover -s tests -v
+
+  distros:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:12", "fedora:41", "opensuse/tumbleweed", "archlinux:latest"]
+    container: ${{ matrix.image }}
+    steps:
+      - name: System packages
+        run: |
+          . /etc/os-release
+          case " $ID $ID_LIKE " in
+            *" debian "*) apt-get update -qq && apt-get install -y -qq python3-venv git procps file sudo ;;
+            *" fedora "*) dnf install -y -q python3 git procps-ng file sudo ;;
+            *suse*)       zypper --non-interactive install python3 git procps file sudo ;;
+            *" arch "*)   pacman -Sy --noconfirm python git procps-ng file sudo ;;
+          esac
+          useradd -m tester
+      - uses: actions/checkout@v4
+      - name: Install and test as a normal user
+        run: |
+          chown -R tester "$GITHUB_WORKSPACE"
+          sudo -u tester bash -c 'cd "$GITHUB_WORKSPACE" && ./install.sh --no-launcher && .venv/bin/python -m unittest discover -s tests'

@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linux Assistant</title>
+<style>
+  :root {
+    --bg: #f6f6f4; --panel: #fff; --text: #1d1d1b; --muted: #6b6b66; --line: #e3e3de;
+    --accent: #2f6f4f; --accent-text: #fff; --warn: #9a5b00; --warn-bg: #fff6e6; --err: #b3261e;
+    --code-bg: #f0f0ec; --you: #e8f1ec;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161715; --panel: #1f201e; --text: #e8e8e3; --muted: #9a9a93; --line: #33342f;
+      --accent: #5fae86; --accent-text: #0d120f; --warn: #f0b45a; --warn-bg: #2b2416; --err: #f28b82;
+      --code-bg: #262724; --you: #1e2b24;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; height: 100vh; display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0; flex: 1; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .seg button { border: 0; background: transparent; color: var(--muted); padding: 5px 10px; cursor: pointer; font: inherit; font-size: 13px; }
+  .seg button.on { background: var(--accent); color: var(--accent-text); }
+  #status { font-size: 12px; color: var(--muted); }
+  main { flex: 1; overflow-y: auto; padding: 16px; }
+  .wrap { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
+  .msg { padding: 10px 14px; border-radius: 10px; white-space: pre-wrap; word-wrap: break-word; }
+  .you { background: var(--you); align-self: flex-end; max-width: 85%; }
+  .bot { background: var(--panel); border: 1px solid var(--line); }
+  .step { font: 12.5px/1.45 ui-monospace, "SFMono-Regular", Menlo, monospace; color: var(--muted); padding: 2px 4px; white-space: pre-wrap; }
+  .step .cmd { color: var(--text); background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+  .step.bad { color: var(--err); }
+  .err { color: var(--err); }
+  .card { border: 1px solid var(--warn); background: var(--warn-bg); border-radius: 10px; padding: 12px 14px; }
+  .card h3 { margin: 0 0 4px; font-size: 14px; color: var(--warn); }
+  .card pre { background: var(--code-bg); padding: 8px 10px; border-radius: 6px; overflow-x: auto; margin: 8px 0; font-size: 13px; }
+  .card .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .card input { flex: 1; min-width: 160px; padding: 7px 9px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font: inherit; }
+  button.primary, button.plain { padding: 7px 14px; border-radius: 7px; cursor: pointer; font: inherit; }
+  button.primary { background: var(--accent); color: var(--accent-text); border: 0; }
+  button.plain { background: transparent; color: var(--text); border: 1px solid var(--line); }
+  button:disabled { opacity: .5; cursor: default; }
+  footer { border-top: 1px solid var(--line); background: var(--panel); padding: 10px 16px; }
+  form { max-width: 820px; margin: 0 auto; display: flex; gap: 8px; }
+  #input { flex: 1; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font: inherit; min-width: 0; }
+  #mic { width: 44px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--text); cursor: pointer; font-size: 18px; }
+  #mic.rec { background: var(--err); color: #fff; border-color: var(--err); }
+  .empty { color: var(--muted); text-align: center; margin-top: 12vh; }
+  .empty code { background: var(--code-bg); padding: 2px 6px; border-radius: 4px; }
+  .app { flex: 1; display: flex; min-height: 0; }
+  .chat { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  aside { width: 260px; flex-shrink: 0; border-right: 1px solid var(--line); background: var(--panel);
+          display: flex; flex-direction: column; min-height: 0; }
+  aside .top { padding: 12px; border-bottom: 1px solid var(--line); }
+  aside .top button { width: 100%; }
+  aside h2 { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin: 12px 14px 6px; }
+  #chats { overflow-y: auto; flex: 1; padding: 0 6px 12px; }
+  .chatItem { display: flex; align-items: center; gap: 6px; padding: 7px 8px; border-radius: 7px; cursor: pointer; }
+  .chatItem:hover { background: var(--code-bg); }
+  .chatItem.on { background: var(--you); }
+  .chatItem .t { flex: 1; min-width: 0; }
+  .chatItem .title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
+  .chatItem .when { font-size: 11.5px; color: var(--muted); }
+  .chatItem .del { border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 16px; padding: 2px 6px; border-radius: 5px; visibility: hidden; }
+  .chatItem:hover .del, .chatItem.on .del { visibility: visible; }
+  .chatItem .del:hover { color: var(--err); background: var(--bg); }
+  .noChats { color: var(--muted); font-size: 13px; padding: 6px 10px; }
+  .card.past .verdict { font-size: 13px; font-weight: 600; }
+  .card.past .verdict.ok { color: var(--accent); }
+  .card.past .verdict.no { color: var(--err); }
+  .md { white-space: normal; }
+  .md p { margin: 0 0 8px; }
+  .md > :last-child { margin-bottom: 0; }
+  .md ul, .md ol { margin: 4px 0 8px; padding-left: 22px; }
+  .md li { margin: 2px 0; }
+  .md h4 { margin: 10px 0 4px; font-size: 15px; }
+  .md h4:first-child { margin-top: 0; }
+  .md code { font: 13px ui-monospace, "SFMono-Regular", Menlo, monospace; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+  .md pre { background: var(--code-bg); padding: 8px 10px; border-radius: 6px; overflow-x: auto; margin: 6px 0 8px; }
+  .md pre code { padding: 0; background: none; }
+  #histBtn { display: none; padding: 5px 10px; font-size: 13px; }
+  .modelPick { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+  #model { font: inherit; font-size: 13px; color: var(--text); background: var(--bg); border: 1px solid var(--line);
+           border-radius: 7px; padding: 5px 8px; max-width: 260px; }
+  .switch { align-self: center; font-size: 12px; color: var(--muted); border: 1px dashed var(--line);
+            border-radius: 999px; padding: 2px 12px; }
+  @media (max-width: 760px) {
+    #histBtn { display: inline-block; }
+    aside { position: fixed; top: 0; bottom: 0; left: 0; z-index: 10; width: min(300px, 85vw);
+            transform: translateX(-100%); transition: transform .15s; box-shadow: 0 0 24px rgba(0,0,0,.25); }
+    aside.open { transform: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <button class="plain" id="histBtn" aria-label="Show chat history">☰ Chats</button>
+  <h1>Linux Assistant</h1>
+  <label class="modelPick" title="Switch model at any time; the chat continues with the new model">
+    <span>Model</span>
+    <select id="model" aria-label="Model"><option>loading…</option></select>
+  </label>
+  <div class="seg"><button id="voiceBtn">🔈 Voice</button></div>
+  <span id="status">connecting…</span>
+</header>
+<div class="app">
+<aside id="side">
+  <div class="top"><button class="primary" id="reset">+ New chat</button></div>
+  <h2>History</h2>
+  <div id="chats"><div class="noChats">Loading…</div></div>
+</aside>
+<div class="chat">
+<main><div class="wrap" id="log">
+  <div class="empty" id="empty">Ask me to do something on this computer, e.g.<br><br>
+    <code>find PDFs I downloaded this week</code> · <code>install htop</code> · <code>how much disk space is left?</code></div>
+</div></main>
+<footer>
+  <form id="form">
+    <button type="button" id="mic" title="Click to talk, click again to send">🎤</button>
+    <input id="input" placeholder="What should I do?" autocomplete="off">
+    <button class="primary" id="send">Send</button>
+  </form>
+</footer>
+</div>
+</div>
+<script>
+const $ = s => document.querySelector(s);
+const log = $('#log'), input = $('#input');
+let ws, busy = false, voiceOn = false, model = '', connError = '';
+// The session key arrives in the URL fragment (never sent to the server in the URL itself).
+let token = location.hash.slice(1);
+try { if (token) sessionStorage.setItem('la-token', token); else token = sessionStorage.getItem('la-token') || ''; } catch {}
+if (location.hash) history.replaceState(null, '', location.pathname);
+
+function add(cls, text) {
+  $('#empty')?.remove();
+  const d = document.createElement('div');
+  d.className = cls; d.textContent = text;
+  log.appendChild(d); d.scrollIntoView({block: 'end'});
+  return d;
+}
+
+// Minimal Markdown for replies: paragraphs, headings, lists, code, bold and italics.
+// Everything is HTML-escaped first, so text from the model can never inject markup or links.
+function esc(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function inline(s) {
+  return s.split(/(`[^`\n]+`)/).map((part, i) => {
+    if (i % 2) return '<code>' + esc(part.slice(1, -1)) + '</code>';
+    return esc(part)
+      .replace(/\*\*(?=\S)(.+?)\*\*/g, '<strong>$1</strong>')
+      .replace(/__(?=\S)(.+?)__/g, '<strong>$1</strong>')
+      .replace(/(^|[^*\w])\*(?=\S)([^*\n]+?)\*(?!\w)/g, '$1<em>$2</em>');
+  }).join('');
+}
+function md(src) {
+  const lines = src.replace(/\r/g, '').split('\n'), out = [];
+  let para = [], list = null;
+  const flushPara = () => { if (para.length) out.push('<p>' + para.map(inline).join('<br>') + '</p>'); para = []; };
+  const flushList = () => {
+    if (!list) return;
+    const start = list.type === 'ol' && list.start !== 1 ? ` start="${list.start}"` : '';
+    out.push(`<${list.type}${start}>` + list.items.map(t => '<li>' + inline(t) + '</li>').join('') + `</${list.type}>`);
+    list = null;
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    let m;
+    if (/^\s*```/.test(line)) {
+      flushPara(); flushList();
+      const code = [];
+      while (++i < lines.length && !/^\s*```/.test(lines[i])) code.push(lines[i]);
+      out.push('<pre><code>' + esc(code.join('\n')) + '</code></pre>');
+    } else if ((m = line.match(/^\s*#{1,6}\s+(.*)$/))) {
+      flushPara(); flushList(); out.push('<h4>' + inline(m[1]) + '</h4>');
+    } else if ((m = line.match(/^\s*[-*+]\s+(.*)$/))) {
+      flushPara();
+      if (list?.type !== 'ul') { flushList(); list = {type: 'ul', items: []}; }
+      list.items.push(m[1]);
+    } else if ((m = line.match(/^\s*(\d+)[.)]\s+(.*)$/))) {
+      flushPara();
+      if (list?.type !== 'ol') { flushList(); list = {type: 'ol', start: +m[1], items: []}; }
+      list.items.push(m[2]);
+    } else if (!line.trim()) {
+      flushPara(); flushList();
+    } else {
+      flushList(); para.push(line);
+    }
+  }
+  flushPara(); flushList();
+  return out.join('');
+}
+function reply(text) {
+  $('#empty')?.remove();
+  const d = document.createElement('div');
+  d.className = 'msg bot md'; d.innerHTML = md(text);
+  log.appendChild(d); d.scrollIntoView({block: 'end'});
+}
+
+function step(payload) {
+  $('#empty')?.remove();
+  const d = document.createElement('div');
+  d.className = 'step';
+  if (payload.purpose) d.append('· ' + payload.purpose + '\n  ');
+  const c = document.createElement('span'); c.className = 'cmd'; c.textContent = '$ ' + payload.command;
+  d.append(c); log.appendChild(d); d.scrollIntoView({block: 'end'});
+}
+
+function card(title, reason, detail, buttons) {
+  $('#empty')?.remove();
+  const d = document.createElement('div'); d.className = 'card';
+  const h = document.createElement('h3'); h.textContent = title; d.append(h);
+  if (reason) { const r = document.createElement('div'); r.textContent = reason; r.style.fontSize = '13px'; d.append(r); }
+  if (detail) { const p = document.createElement('pre'); p.textContent = detail; d.append(p); }
+  const row = document.createElement('div'); row.className = 'row';
+  const btns = buttons.map(([label, cls, fn]) => {
+    const b = document.createElement('button'); b.type = 'button'; b.className = cls; b.textContent = label;
+    b.onclick = () => { btns.forEach(x => x.disabled = true); fn(); };
+    row.append(b); return b;
+  });
+  d.append(row); log.appendChild(d); d.scrollIntoView({block: 'end'});
+  btns[0].focus();
+}
+
+const CLOUD_NOTE = 'While a cloud model is selected, the output of commands it runs and files it reads is sent to Anthropic (recognisable secrets are redacted).';
+
+function consentCard(m) {
+  const s = m.summary;
+  const items = s.items.join('\n') + (s.more ? `\n… and ${s.more} more` : '');
+  card('Send local tool output to ' + m.label + '?',
+    `So far this chat's ${s.results} tool results (${s.chars} characters of command output and file contents) stayed on this machine. ` +
+    'Sending the chat shares them with Anthropic; recognisable secrets are redacted. Or start a fresh cloud chat and leave this one as it is.',
+    items, [
+      ['Send this chat', 'primary', () => { wsSend({type: 'model', spec: m.spec, consent: 'send'}); if (m.pending_text) wsSend({type: 'ask', text: m.pending_text}); }],
+      ['Start a fresh cloud chat', 'plain', () => wsSend({type: 'model', spec: m.spec, consent: 'fresh'})],
+      ['Cancel', 'plain', () => { $('#model').value = model; }],
+    ]);
+}
+
+const EMPTY_HTML = log.innerHTML;
+let currentChat = null, chatItems = [];
+
+function clearLog() { log.innerHTML = EMPTY_HTML; }
+
+function when(iso) {
+  if (!iso) return '';
+  const d = new Date(iso), now = new Date();
+  const time = d.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+  if (d.toDateString() === now.toDateString()) return 'Today ' + time;
+  const y = new Date(now); y.setDate(now.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return 'Yesterday ' + time;
+  return d.toLocaleDateString([], {month: 'short', day: 'numeric', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric'}) + ' ' + time;
+}
+
+function renderChats() {
+  const box = $('#chats'); box.innerHTML = '';
+  if (!chatItems.length) { box.innerHTML = '<div class="noChats">No saved chats yet.</div>'; return; }
+  for (const c of chatItems) {
+    const row = document.createElement('div');
+    row.className = 'chatItem' + (c.id === currentChat ? ' on' : '');
+    row.title = c.title || '(untitled)';
+    const t = document.createElement('div'); t.className = 't';
+    const title = document.createElement('div'); title.className = 'title'; title.textContent = c.title || '(untitled)';
+    const w = document.createElement('div'); w.className = 'when';
+    w.textContent = when(c.updated) + (c.model_label ? ' · ' + c.model_label.replace(/ \((cloud|local[^)]*)\)$/, '') : '');
+    t.append(title, w);
+    const del = document.createElement('button'); del.className = 'del'; del.textContent = '×';
+    del.title = 'Delete this chat'; del.setAttribute('aria-label', 'Delete chat: ' + (c.title || 'untitled'));
+    del.onclick = e => {
+      e.stopPropagation();
+      if (busy) return;
+      if (confirm(`Delete "${c.title || 'untitled'}"? This can't be undone.`))
+        wsSend({type: 'delete_chat', id: c.id});
+    };
+    row.onclick = () => {
+      if (busy || c.id === currentChat) return;
+      wsSend({type: 'open_chat', id: c.id});
+      $('#side').classList.remove('open');
+    };
+    row.append(t, del); box.append(row);
+  }
+}
+
+function renderModels(items) {
+  const sel = $('#model'); sel.innerHTML = '';
+  for (const [group, title] of [['cloud', 'Cloud (Claude API)'], ['local', 'Local (Ollama, on this machine)']]) {
+    const og = document.createElement('optgroup'); og.label = title;
+    for (const m of items.filter(x => x.group === group)) {
+      const o = document.createElement('option'); o.value = m.spec; o.textContent = m.label; og.append(o);
+    }
+    if (og.children.length) sel.append(og);
+  }
+  if (model) sel.value = model;
+}
+
+function switchNote(label, cloud) {
+  $('#empty')?.remove();
+  const d = document.createElement('div'); d.className = 'switch';
+  d.textContent = 'Switched to ' + label + ' · the conversation continues' + (cloud ? '. ' + CLOUD_NOTE : '');
+  log.appendChild(d); d.scrollIntoView({block: 'end'});
+}
+
+function pastApproval(e) {
+  $('#empty')?.remove();
+  const d = document.createElement('div'); d.className = 'card past';
+  const h = document.createElement('h3'); h.textContent = 'Approval: ' + e.summary; d.append(h);
+  if (e.reason) { const r = document.createElement('div'); r.textContent = 'Why I asked: ' + e.reason; r.style.fontSize = '13px'; d.append(r); }
+  if (e.detail) { const p = document.createElement('pre'); p.textContent = e.detail; d.append(p); }
+  const v = document.createElement('div'); v.className = 'verdict ' + (e.ok ? 'ok' : 'no');
+  v.textContent = e.ok ? '✓ You allowed this' : '✗ You denied this';
+  d.append(v); log.appendChild(d);
+}
+
+function replay(transcript) {
+  clearLog();
+  for (const e of transcript) {
+    if (e.kind === 'user') add('msg you', e.text);
+    else if (e.kind === 'reply') reply(e.text);
+    else if (e.kind === 'error') add('msg bot err', e.text);
+    else if (e.kind === 'step') step(e);
+    else if (e.kind === 'exit') add('step bad', '  exit ' + e.code);
+    else if (e.kind === 'text') add('step', e.text);
+    else if (e.kind === 'notice') add('step bad', e.text);
+    else if (e.kind === 'approval') pastApproval(e);
+    else if (e.kind === 'model') switchNote(e.label);
+  }
+  log.lastElementChild?.scrollIntoView({block: 'end'});
+}
+
+function setStatus(s) {
+  busy = s.busy; model = s.model; voiceOn = s.voice;
+  if (s.chat_id !== currentChat) { currentChat = s.chat_id; renderChats(); }
+  $('#model').value = model; $('#model').disabled = busy;
+  $('#voiceBtn').classList.toggle('on', voiceOn);
+  $('#status').textContent = busy ? 'working…' : s.label;
+  $('#send').disabled = busy;
+}
+
+async function speak(text) {
+  const r = await fetch('/tts', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-LA-Token': token}, body: JSON.stringify({text})});
+  if (r.ok) new Audio(URL.createObjectURL(await r.blob())).play();
+  else if (r.status === 503) add('step bad', 'Voice output unavailable: ' + ((await r.json()).detail || ''));
+}
+
+function connect() {
+  if (!token) { $('#status').textContent = 'missing session key – open the link printed in the terminal'; return; }
+  ws = new WebSocket(`ws://${location.host}/ws?t=${encodeURIComponent(token)}`);
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.type === 'status') setStatus(m);
+    else if (m.type === 'chats') { chatItems = m.items; renderChats(); }
+    else if (m.type === 'models') renderModels(m.items);
+    else if (m.type === 'model_changed') switchNote(m.label, m.cloud);
+    else if (m.type === 'consent_req') consentCard(m);
+    else if (m.type === 'unload_offer') card('Unload ' + m.model + ' from memory?',
+      `You switched away from it, but it still uses about ${m.gb} GB. Ollama would unload it by itself after a few idle minutes.`, '', [
+        ['Unload', 'primary', () => wsSend({type: 'unload', model: m.model})],
+        ['Keep loaded', 'plain', () => {}],
+      ]);
+    else if (m.type === 'unloaded') add('step', 'Unloaded ' + m.model + ' from memory.');
+    else if (m.type === 'chat_loaded') { currentChat = m.id; replay(m.transcript); renderChats(); }
+    else if (m.type === 'reply') { reply(m.text); if (voiceOn) speak(m.text); }
+    else if (m.type === 'error') add('msg bot err', m.text);
+    else if (m.type === 'event') {
+      if (m.kind === 'tool_start') step(m.payload);
+      else if (m.kind === 'tool_end' && m.payload.code) add('step bad', '  exit ' + m.payload.code);
+      else if (m.kind === 'text') add('step', m.payload.text);
+      else if (m.kind === 'notice') add('step bad', m.payload.text);
+      else if (m.kind === 'waiting') add('step', '… ' + m.payload.text);
+    }
+    else if (m.type === 'approve_req') card('Approval needed: ' + m.summary, 'Why I am asking: ' + m.reason, m.detail, [
+      ['Allow', 'primary', () => wsSend({type: 'approve', id: m.id, value: true})],
+      ['Deny', 'plain', () => wsSend({type: 'approve', id: m.id, value: false})],
+    ]);
+  };
+  ws.onopen = () => { connError = ''; };
+  ws.onclose = async () => {
+    // Find out why: server gone (keep retrying) or this page's key is out of date (stop).
+    let keyOk = null;
+    try {
+      const r = await fetch('/ping', {headers: {'X-LA-Token': token}, cache: 'no-store'});
+      if (r.ok) keyOk = (await r.json()).key_ok;
+    } catch {}
+    if (keyOk === false) {
+      connError = "This page's key is from an earlier launch of the assistant. Open the new link printed in the terminal where it was started.";
+      $('#status').textContent = 'outdated key';
+      return;
+    }
+    connError = 'Not connected: the assistant server is not running or is restarting. Retrying…';
+    $('#status').textContent = 'disconnected – retrying';
+    setTimeout(connect, 1500);
+  };
+}
+connect();
+
+function send(text) {
+  text = text.trim();
+  if (!text) return;
+  if (!ws || ws.readyState !== 1) {
+    notConnected(connError || (token ? 'Still connecting to the assistant. Try again in a moment.'
+      : 'This page has no key. Open the link printed in the terminal where the assistant was started.'));
+    return false;
+  }
+  if (busy) { notConnected('Still working on the previous request. Wait for it to finish (or answer its approval card).'); return false; }
+  $('#notConnected')?.remove();
+  add('msg you', text);
+  ws.send(JSON.stringify({type: 'ask', text}));
+  return true;
+}
+
+// One visible notice explaining why something can't be sent (replaced, not stacked).
+function notConnected(text) {
+  $('#notConnected')?.remove();
+  const d = add('step bad', text); d.id = 'notConnected';
+}
+
+// Send a control message, or explain why it can't go.
+function wsSend(msg) {
+  if (ws && ws.readyState === 1) { ws.send(JSON.stringify(msg)); return true; }
+  notConnected(connError || 'Not connected to the assistant yet.');
+  return false;
+}
+
+// Keep the typed text if it couldn't be sent.
+$('#form').onsubmit = e => { e.preventDefault(); if (send(input.value)) input.value = ''; };
+$('#model').onchange = e => {
+  if (!wsSend({type: 'model', spec: e.target.value})) e.target.value = model;
+};
+$('#voiceBtn').onclick = () => wsSend({type: 'voice', on: !voiceOn});
+$('#reset').onclick = () => {
+  if (busy) return;
+  if (wsSend({type: 'reset'})) { clearLog(); $('#side').classList.remove('open'); input.focus(); }
+};
+$('#histBtn').onclick = () => $('#side').classList.toggle('open');
+
+// Push-to-talk: click to start, click again to transcribe and send.
+let rec, chunks = [];
+$('#mic').onclick = async () => {
+  const mic = $('#mic');
+  if (rec && rec.state === 'recording') { rec.stop(); return; }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+    rec = new MediaRecorder(stream); chunks = [];
+    rec.ondataavailable = e => chunks.push(e.data);
+    rec.onstop = async () => {
+      stream.getTracks().forEach(t => t.stop()); mic.classList.remove('rec');
+      const fd = new FormData(); fd.append('audio', new Blob(chunks, {type: rec.mimeType}), 'speech.webm');
+      $('#status').textContent = 'transcribing…';
+      const r = await fetch('/transcribe', {method: 'POST', headers: {'X-LA-Token': token}, body: fd});
+      if (!r.ok) {
+        const why = r.status === 503 ? (await r.json()).detail : r.status === 413 ? 'the recording is too long' : 'transcription failed';
+        add('step bad', 'Voice input unavailable: ' + why);
+        return;
+      }
+      const {text} = await r.json();
+      if (text) { if (!voiceOn) wsSend({type: 'voice', on: true}); if (!send(text)) input.value = text; }
+      else add('step bad', 'Did not catch that.');
+    };
+    rec.start(); mic.classList.add('rec');
+  } catch (err) {
+    add('step bad', err.name === 'NotFoundError'
+      ? 'No microphone found. A Bluetooth headset only offers its microphone in "Headset" (HSP/HFP) mode: switch it in Settings > Sound > Input (or connect a mic), then click the mic again.'
+      : err.name === 'NotAllowedError'
+        ? 'Microphone access was blocked. Allow it for this page in the browser (the icon left of the address bar), then try again.'
+        : 'Microphone unavailable: ' + err.message);
+  }
+};
+</script>
+</body>
+</html>
