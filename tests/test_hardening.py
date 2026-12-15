@@ -4,10 +4,14 @@ Run with:  .venv/bin/python -m unittest discover -s tests -v
 No real sudo, no model calls: back ends are faked and files live in temporary folders.
 """
 
+import datetime
 import json
 import os
 import stat
+import shutil
 import tempfile
+import itertools
+import threading
 import time
 import tomllib
 import unittest
@@ -17,12 +21,21 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from assistant import agent as agent_mod
-from assistant import safety, tools, voice
+from assistant import history, safety, tools, voice
 from assistant.agent import INTERRUPTED, ClaudeBackend, CloudConsentNeeded, check_history
 from assistant.history import ChatStore, Session, check_chat
 from test_history import FAKE_MODELS, Base
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def setUpModule():
+    """No test may write to the real audit log, whatever it forgets to patch."""
+    d = tempfile.mkdtemp()
+    p = mock.patch.object(tools, "AUDIT_LOG", Path(d) / "audit.log")
+    p.start()
+    unittest.addModuleCleanup(p.stop)
+    unittest.addModuleCleanup(shutil.rmtree, d, True)
 
 
 class TmpCase(unittest.TestCase):
@@ -1772,3 +1785,661 @@ class MicrophoneHelp(unittest.TestCase):
             with self.subTest(family=family), \
                     mock.patch.object(agent_mod, "distro_family", return_value=family):
                 self.assertIn(cmd, voice.install_hint("ffmpeg"))
+
+
+class FixedWebKey(TmpCase):
+    def test_key_is_made_once_private_and_reused(self):
+        from assistant import web
+        path = self.dir / "state" / "web_key"
+        k1 = web.web_key(path=path)
+        self.assertGreaterEqual(len(k1), 32)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(path.parent).st_mode & 0o077, 0)
+        self.assertEqual(web.web_key(path=path), k1)               # same key next launch
+        k2 = web.web_key(new=True, path=path)                      # --new-key
+        self.assertNotEqual(k2, k1)
+        self.assertEqual(web.web_key(path=path), k2)
+
+    def test_unsafe_key_files_are_replaced(self):
+        from assistant import web
+        path = self.dir / "web_key"
+        path.write_text("x" * 40 + "\n")
+        os.chmod(path, 0o644)                                       # readable by others
+        self.assertNotEqual(web.web_key(path=path), "x" * 40)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        target = self.dir / "elsewhere"
+        target.write_text("y" * 40)
+        os.chmod(target, 0o600)
+        path.unlink()
+        path.symlink_to(target)                                     # a planted link
+        self.assertNotEqual(web.web_key(path=path), "y" * 40)
+        self.assertFalse(path.is_symlink())
+        self.assertEqual(target.read_text(), "y" * 40)             # link target untouched
+
+    def test_assistant_cannot_read_the_key(self):
+        key = os.path.expanduser("~/.local/state/linux-assistant/web_key")
+        self.assertTrue(safety.secret_path(key))
+        self.assertIsNotNone(safety.read_only_reason(f"cat {key}"))
+
+    def test_only_this_computer_is_served(self):
+        from assistant import web
+        with mock.patch.object(web, "list_models", return_value=FAKE_MODELS):
+            from assistant.history import ChatStore
+            app = web.create_app("claude", 8765, "k" * 40, store=ChatStore(self.dir / "chats"),
+                                 local_only=True)
+            other = TestClient(app, base_url="http://127.0.0.1:8765", client=("192.168.1.50", 5000))
+            self.assertEqual(other.get("/").status_code, 403)
+            self.assertEqual(other.get("/ping", headers={"x-la-token": "k" * 40}).status_code, 403)
+            local = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 5000))
+            self.assertEqual(local.get("/").status_code, 200)
+            with self.assertRaises(Exception):
+                with other.websocket_connect(f"ws://127.0.0.1:8765/ws?t={'k' * 40}",
+                                             headers={"origin": "http://127.0.0.1:8765"}) as ws:
+                    ws.receive_json()
+            with local.websocket_connect(f"ws://127.0.0.1:8765/ws?t={'k' * 40}",
+                                         headers={"origin": "http://127.0.0.1:8765"}) as ws:
+                self.assertTrue(ws.receive_json())
+
+
+class BrowserPairing(TmpCase):
+    def app(self):
+        from assistant import web
+        from assistant.history import ChatStore
+        return web.create_app("claude", 8765, "k" * 40, store=ChatStore(self.dir / "chats"),
+                              local_only=True)
+
+    def post(self, client, code, origin="http://127.0.0.1:8765"):
+        return client.post("/pair", json={"code": code}, headers={"origin": origin})
+
+    def test_code_gives_the_key_once(self):
+        app = self.app()
+        c = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 5000))
+        code = app.state.new_pairing_code()
+        r = self.post(c, code)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["key"], "k" * 40)
+        self.assertEqual(self.post(c, code).status_code, 403)          # single use
+        self.assertEqual(self.post(c, "made-up").status_code, 403)
+
+    def test_code_expires(self):
+        from assistant import web
+        app = self.app()
+        c = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 5000))
+        with mock.patch.object(web, "PAIR_SECONDS", -1):
+            code = app.state.new_pairing_code()
+        self.assertEqual(self.post(c, code).status_code, 403)
+
+    def test_other_sites_and_computers_cannot_pair(self):
+        app = self.app()
+        local = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 5000))
+        code = app.state.new_pairing_code()
+        self.assertEqual(self.post(local, code, origin="https://evil.example").status_code, 403)
+        self.assertEqual(self.post(local, code).status_code, 403)       # burned by the bad try
+        code = app.state.new_pairing_code()
+        far = TestClient(app, base_url="http://127.0.0.1:8765", client=("10.0.0.9", 5000))
+        self.assertEqual(self.post(far, code).status_code, 403)
+        rebound = TestClient(app, base_url="http://evil.example:8765", client=("127.0.0.1", 5000))
+        self.assertEqual(self.post(rebound, code).status_code, 403)
+
+    def test_browser_gets_a_pairing_code_not_the_key_and_no_secrets(self):
+        from assistant import web
+        with mock.patch.dict(os.environ, {"DISPLAY": ":0", "ANTHROPIC_API_KEY": "sk-ant-fake-123"}), \
+                mock.patch("shutil.which", return_value="/usr/bin/xdg-open"), \
+                mock.patch("subprocess.Popen") as popen:
+            self.assertTrue(web.open_browser("http://127.0.0.1:8765/#pair=abc"))
+        argv, env = popen.call_args[0][0], popen.call_args[1]["env"]
+        self.assertEqual(argv, ["/usr/bin/xdg-open", "http://127.0.0.1:8765/#pair=abc"])
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(web.open_browser("http://127.0.0.1:8765/"))   # no desktop
+
+
+FAKE_SUDO = r"""#!/bin/bash
+# Stand-in for sudo: password "right-pw"; remembers authentication per parent process, like the
+# real one without a terminal. Never touches real root.
+dir="$FAKE_SUDO_DIR"; stamp="$dir/ts-$PPID"
+if [ "$1" = "-k" ]; then rm -f "$stamp"; echo "k $PPID" >> "$dir/log"; exit 0; fi
+if [ "$1" = "-n" ]; then shift; [ -e "$stamp" ] || { echo "sudo: a password is required" >&2; exit 1; }; exec "$@"; fi
+if [ "$1" = "-S" ]; then
+  IFS= read -r pw || pw=""
+  [ "$pw" = "right-pw" ] || exit 1
+  touch "$stamp"; echo "v $PPID" >> "$dir/log"; exit 0
+fi
+[ -e "$stamp" ] || { echo "sudo: a terminal is required to read the password" >&2; exit 1; }
+echo "ran as root: $*" >> "$dir/log"
+exec "$@"
+"""
+
+
+class PasswordSudo(TmpCase):
+    def setUp(self):
+        super().setUp()
+        self.fake = self.dir / "fakebin"
+        self.fake.mkdir()
+        (self.fake / "sudo").write_text(FAKE_SUDO)
+        os.chmod(self.fake / "sudo", 0o755)
+        real_env = tools.minimal_env
+
+        def env(*a, **k):
+            e = real_env(*a, **k)
+            e["PATH"] = f"{self.fake}:{e['PATH']}"
+            e["FAKE_SUDO_DIR"] = str(self.fake)
+            return e
+        p = mock.patch.object(tools, "minimal_env", env)
+        p.start()
+        self.addCleanup(p.stop)
+        self.answer = True
+        self.typed = []
+        self.ex.hooks.password = lambda command, warning: (self.typed.append((command, warning))
+                                                           or self.pw)
+        self.pw = "right-pw"
+
+    def log(self):
+        f = self.fake / "log"
+        return f.read_text() if f.exists() else ""
+
+    def test_off_by_default_never_asks_for_a_password(self):
+        out, err = self.run_cmd("sudo echo hi")
+        self.assertEqual(self.typed, [])
+        self.assertIn("password is required", out)
+        self.assertNotIn("ran as root", self.log())
+
+    def test_right_password_runs_and_access_is_revoked_after(self):
+        self.ex.sudo_enabled = True
+        out, err = self.run_cmd("sudo echo installed && sudo echo restarted")
+        self.assertFalse(err, out)
+        self.assertIn("installed", out)
+        self.assertIn("restarted", out)
+        self.assertIn("password sudo", self.typed[0][1].lower())
+        self.assertIn("YOU ARE TAKING THE RISK", self.typed[0][1])
+        log = self.log()
+        self.assertEqual(log.count("ran as root"), 2)
+        v, k = [l.split()[1] for l in log.splitlines() if l[0] in "vk"]
+        self.assertEqual(v, k)                                   # revoked for the same process
+        self.assertEqual(list(self.fake.glob("ts-*")), [])       # nothing left unlocked
+        out, err = self.run_cmd("sudo echo again")               # next command: asked again
+        self.assertEqual(len(self.typed), 2)
+
+    def test_wrong_password_runs_nothing(self):
+        self.ex.sudo_enabled = True
+        self.pw = "wrong"
+        out, err = self.run_cmd("sudo echo should-not-run; echo nor-this")
+        self.assertTrue(err)
+        self.assertIn("did not accept the password", out)
+        self.assertNotIn("nor-this", out)
+        self.assertNotIn("ran as root", self.log())
+
+    def test_cancel_or_decline_runs_nothing(self):
+        self.ex.sudo_enabled = True
+        self.pw = None
+        out, err = self.run_cmd("sudo echo x")
+        self.assertIn("did not enter the sudo password", out)
+        self.answer = False
+        self.pw = "right-pw"
+        self.typed.clear()
+        out, err = self.run_cmd("sudo echo x")
+        self.assertEqual(self.typed, [])                         # declined before any password
+        self.assertNotIn("ran as root", self.log())
+
+    def test_command_cannot_read_the_password(self):
+        self.ex.sudo_enabled = True
+        out, err = self.run_cmd("sudo true; ls /proc/$$/fd; for f in /proc/$$/fd/*; do "
+                                "cat $f 2>/dev/null </dev/null & sleep 0.1; kill $! 2>/dev/null; done; "
+                                "cat /proc/$$/environ | tr '\\0' '\\n'")
+        self.assertNotIn("right-pw", out)
+        listed = out.split("stdout:\n", 1)[1].split()
+        fds = [t for t in listed[:6] if t.isdigit()]
+        self.assertTrue(fds and set(fds) <= {"0", "1", "2", "255"}, listed[:6])
+
+    def test_password_never_reaches_model_logs_or_events(self):
+        self.ex.sudo_enabled = True
+        events = []
+        self.ex.hooks.event = lambda kind, payload: events.append(json.dumps(payload))
+        out, err = self.run_cmd("sudo printf 'right-%s\\n' pw")   # output that equals it
+        self.assertNotIn("right-pw", out)
+        self.assertIn("[password removed]", out)
+        self.assertFalse(any("right-pw" in e for e in events))
+        self.assertNotIn("right-pw", tools.AUDIT_LOG.read_text())
+
+    def test_read_only_commands_never_trigger_a_password(self):
+        self.ex.sudo_enabled = True
+        self.run_cmd("ls")
+        self.assertEqual(self.typed, [])
+
+    def test_model_is_told(self):
+        self.assertIn("pkexec", agent_mod.system_prompt(False, sudo=False))
+        on = agent_mod.system_prompt(False, sudo=True)
+        self.assertIn("turned on password sudo", on)
+        self.assertIn("Never ask for the password in chat", on)
+
+
+class TerminalSudo(unittest.TestCase):
+    def run_in_pty(self, script, keys, trigger):
+        # Same harness as TerminalApprovals, waiting for a different prompt.
+        import fcntl
+        import pty
+        import select
+        import subprocess
+        import sys
+        import termios
+        master, slave = pty.openpty()
+
+        def make_controlling_terminal():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        proc = subprocess.Popen([sys.executable, "-c", script], stdin=slave, stdout=slave,
+                                stderr=slave, cwd=str(ROOT), preexec_fn=make_controlling_terminal,
+                                close_fds=True)
+        os.close(slave)
+        out, sent, end = b"", False, time.time() + 15
+        while time.time() < end:
+            if select.select([master], [], [], 0.2)[0]:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out += chunk
+            if not sent and trigger in out:
+                time.sleep(0.2)          # let the prompt switch echo off first
+                os.write(master, keys)
+                sent = True
+            if proc.poll() is not None and not select.select([master], [], [], 0.1)[0]:
+                break
+        proc.wait(10)
+        os.close(master)
+        return out
+
+    def test_password_is_read_without_echo(self):
+        out = self.run_in_pty("from assistant import cli\n"
+                              "pw = cli.sudo_password('sudo apt-get install -y vlc', 'RISK NOTE')\n"
+                              "print('LEN', len(pw or ''))", b"s3cret-pw\r", b"sudo password")
+        self.assertIn(b"LEN 9", out, out)
+        self.assertNotIn(b"s3cret-pw", out)                 # never shown on screen
+        self.assertIn(b"RISK NOTE", out)
+        self.assertIn(b"sudo apt-get install -y vlc", out)
+
+    def test_empty_password_cancels(self):
+        out = self.run_in_pty("from assistant import cli\n"
+                              "print('GOT', cli.sudo_password('sudo true', 'w'))", b"\r",
+                              b"sudo password")
+        self.assertIn(b"GOT None", out, out)
+        self.assertIn(b"Cancelled", out)
+
+    def test_turning_on_needs_the_exact_acceptance(self):
+        import contextlib
+        import io
+        from assistant import cli
+        ex = tools.Executor(tools.Hooks(approve=lambda *a: False))
+        for typed, on in [("yes", False), ("", False), (None, False), ("I accept the risk", True)]:
+            ex.sudo_enabled = False
+            buf = io.StringIO()
+            with mock.patch.object(cli, "tty_input", return_value=typed), \
+                    contextlib.redirect_stdout(buf):
+                cli.toggle_sudo(ex)
+            with self.subTest(typed=typed):
+                self.assertEqual(ex.sudo_enabled, on)
+                self.assertIn("YOU ARE TAKING THE RISK", buf.getvalue())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cli.toggle_sudo(ex)                              # second /sudo turns it off
+        self.assertFalse(ex.sudo_enabled)
+        self.assertIn("off", buf.getvalue())
+
+
+class WebSudo(TmpCase):
+    def connect(self):
+        from assistant import web
+        from assistant.history import ChatStore
+        p = mock.patch.object(web, "list_models", return_value=FAKE_MODELS)
+        p.start()
+        self.addCleanup(p.stop)
+        self.app = web.create_app("claude", 8765, "tok", store=ChatStore(self.dir / "chats"))
+        client = TestClient(self.app, base_url="http://127.0.0.1:8765")
+        cm = client.websocket_connect("ws://127.0.0.1:8765/ws?t=tok",
+                                      headers={"origin": "http://127.0.0.1:8765"})
+        ws = cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+        return ws
+
+    def status(self, ws):
+        while (m := ws.receive_json())["type"] != "status":
+            pass
+        return m
+
+    def test_turning_on_needs_acceptance_and_off_always_works(self):
+        ws = self.connect()
+        first = self.status(ws)
+        self.assertFalse(first["sudo"])
+        self.assertIn("YOU ARE TAKING THE RISK", first["sudo_note"])
+        ws.send_json({"type": "sudo", "on": True})                       # no acceptance
+        self.assertFalse(self.status(ws)["sudo"])
+        ws.send_json({"type": "sudo", "on": True, "accepted": "ok"})
+        self.assertFalse(self.status(ws)["sudo"])
+        ws.send_json({"type": "sudo", "on": True, "accepted": "I accept the risk"})
+        self.assertTrue(self.status(ws)["sudo"])
+        ws.send_json({"type": "sudo", "on": False})
+        self.assertFalse(self.status(ws)["sudo"])
+        log = tools.AUDIT_LOG.read_text()
+        self.assertIn('"sudo_mode"', log)
+
+    def test_password_answer_reaches_only_the_waiting_command(self):
+        from assistant import web
+        sent = []
+        bridge = web.Bridge.__new__(web.Bridge)
+        bridge.ids, bridge.pending, bridge.closed = itertools.count(1), {}, False
+        bridge.send = lambda msg: sent.append(msg)
+        t = threading.Thread(target=lambda: sent.append(("got", bridge.ask_password("sudo x", "W"))))
+        t.start()
+        for _ in range(50):
+            if sent:
+                break
+            time.sleep(0.02)
+        req = sent[0]
+        self.assertEqual((req["type"], req["command"], req["warning"]), ("password_req", "sudo x", "W"))
+        bridge.answer(req["id"], "pw-123")
+        t.join(5)
+        self.assertEqual(sent[-1], ("got", "pw-123"))
+        bridge.answer(req["id"], "late")                                 # nothing waiting: ignored
+        t2 = threading.Thread(target=lambda: sent.append(("got", bridge.ask_password("sudo y", "W"))))
+        t2.start()
+        for _ in range(50):
+            if len(sent) > 2:
+                break
+            time.sleep(0.02)
+        bridge.answer(sent[2]["id"], None)                               # Cancel
+        t2.join(5)
+        self.assertEqual(sent[-1], ("got", None))
+
+
+class SudoNoticeToModel(TmpCase):
+    def test_model_is_told_when_sudo_changes_and_only_then(self):
+        seen = []
+
+        class B:
+            spec, notice = "ollama:stand-in", None
+            def label(self): return "stand-in"
+            def step(self, system, history):
+                seen.append((system, history[-1]["text"]))
+                return "ok", [], None
+        a = agent_mod.Agent.__new__(agent_mod.Agent)
+        a.hooks, a.voice, a.history, a.cloud_ok = tools.Hooks(approve=lambda *x: True), False, [], 0
+        a.executor, a.backend, a.sudo_told = tools.Executor(a.hooks), B(), False
+        a.is_cloud = lambda: False
+        a.ask("hello")
+        self.assertNotIn("Note from the app", seen[-1][1])
+        a.executor.sudo_enabled = True
+        a.ask("now try it")
+        self.assertIn("password sudo is now ON", seen[-1][1])
+        self.assertIn("YOU CAN", seen[-1][0])
+        a.ask("again")
+        self.assertNotIn("Note from the app", seen[-1][1])           # told once only
+        a.executor.sudo_enabled = False
+        a.ask("off now")
+        self.assertIn("password sudo is now OFF", seen[-1][1])
+        self.assertIn("pkexec", seen[-1][0])
+
+
+class PersonalDataToCloud(TmpCase):
+    SSN = "078-05-1120"
+
+    def make(self, spec="claude:fake", steps=None):
+        self.asked, self.seen = [], []
+        test = self
+
+        class B:
+            notice = None
+            def __init__(self): self.spec, self.queue = spec, list(steps or [])
+            def label(self): return self.spec
+            def step(self, system, history):
+                test.seen.append(json.dumps(history))
+                return self.queue.pop(0) if self.queue else ("done", [], None)
+        hooks = tools.Hooks(approve=lambda *a: True,
+                            privacy=lambda f: self.asked.append(f) or self.allow)
+        a = agent_mod.Agent("ollama:stand-in", hooks)
+        a.backend = B()
+        a._sync_cloud()
+        self.allow = False
+        return a
+
+    def test_detector(self):
+        from assistant import privacy
+        for text in [f"my ssn is {self.SSN}", "SSN: 078051120", "card 4111 1111 1111 1111",
+                     "IBAN DE89 3704 0044 0532 0130 00", "Passport No: X12345678", "DOB: 04/12/1985",
+                     "x" * 900, "My passport number is X12345678", "my SSN was 078-05-1120",
+                     "account number = 1234567890", "my date of birth is 04/12/1985"]:
+            with self.subTest(text=text[:30]):
+                self.assertTrue(privacy.scan_text(text))
+        for text in ["Filesystem 916G 474G 396G 55% /", "2026-12-12T22:56:10", "call 555-123-4567",
+                     "Python 3.12.3", "pid 649950 rss 7303080", "uuid 123e4567-e89b-12d3-a456-426614174000",
+                     "4111 1111 1111 1112", "000-12-3456", "The passport is valid",
+                     "my account is ready", "the passport office is open 9-5"]:
+            with self.subTest(text=text):
+                self.assertEqual(privacy.scan_text(text), [])
+        found = privacy.scan_text(f"ssn {self.SSN}")
+        self.assertNotIn("078", json.dumps(found))               # the warning is masked
+        self.assertTrue(privacy.scan_call("run_command", {"command": "tesseract scan.png -"}))
+        self.assertTrue(privacy.scan_call("read_file", {"path": "~/Documents/passport_scan.txt"}))
+        self.assertEqual(privacy.scan_call("read_file", {"path": "~/notes/todo.txt"}), [])
+
+    def test_message_with_ssn_is_stopped_and_never_sent(self):
+        a = self.make()
+        reply = a.ask(f"fill in the form, my SSN is {self.SSN}")
+        self.assertEqual(self.seen, [])                          # the cloud model got nothing
+        self.assertIn("Not sent", reply)
+        self.assertEqual(self.asked[0][0]["where"], "your message")
+        self.assertFalse(any(self.SSN in json.dumps(e) for e in a.history))
+        self.assertIn("sensitive_withheld", tools.AUDIT_LOG.read_text())
+        self.assertNotIn(self.SSN, tools.AUDIT_LOG.read_text())
+
+    def test_sent_when_the_user_confirms(self):
+        a = self.make()
+        self.allow = True
+        a.ask(f"my SSN is {self.SSN}, remember it")
+        self.assertIn(self.SSN, self.seen[0])
+        self.assertIn("sensitive_sent", tools.AUDIT_LOG.read_text())
+        a.ask("thanks")                                          # already decided: not asked again
+        self.assertEqual(len(self.asked), 1)
+
+    def test_tool_output_with_personal_data_is_withheld(self):
+        doc = self.dir / "form.txt"
+        doc.write_text(f"Name: Pat\nSocial Security Number: {self.SSN}\n")
+        a = self.make(steps=[("", [("c1", "read_file", {"path": str(doc)})], None)])
+        a.ask(f"what is in {doc}?")
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn("read_file", self.asked[0][0]["where"])
+        self.assertNotIn(self.SSN, self.seen[-1])
+        self.assertIn("Withheld by the app", self.seen[-1])
+
+    def test_local_models_are_not_interrupted(self):
+        a = self.make(spec="ollama:stand-in")
+        a.ask(f"my SSN is {self.SSN}")
+        self.assertEqual(self.asked, [])
+        self.assertIn(self.SSN, self.seen[0])                    # stays on this machine
+
+    def test_switching_from_local_to_cloud_checks_the_earlier_chat(self):
+        a = self.make(spec="ollama:stand-in")
+        a.ask(f"note: SSN {self.SSN}")
+        a.backend.spec = "claude:fake"
+        a._sync_cloud()
+        a.allow_cloud()
+        a.ask("now summarize")
+        self.assertEqual(len(self.asked), 1)
+        self.assertNotIn(self.SSN, self.seen[-1])
+
+    def test_terminal_needs_the_word_send(self):
+        import contextlib
+        import io
+        from assistant import cli
+        f = [{"kind": "Social Security number", "masked": "•••••1120", "where": "your message"}]
+        for typed, ok in [("send", True), ("yes", False), ("", False), (None, False)]:
+            buf = io.StringIO()
+            with mock.patch.object(cli, "tty_input", return_value=typed), contextlib.redirect_stdout(buf):
+                self.assertEqual(cli.privacy_check(f), ok)
+            self.assertIn("STOPPED", buf.getvalue())
+            self.assertIn("•••••1120", buf.getvalue())
+
+
+# --- Pictures, chat organisation, retention ------------------------------------------------------
+
+import base64 as _b64
+
+PNG = {"media_type": "image/png", "data": _b64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\0" * 64).decode()}
+THUMB = "data:image/jpeg;base64," + _b64.b64encode(b"\xff\xd8\xff" + b"\0" * 32).decode()
+
+
+class Pictures(Base):
+    def test_only_real_pictures_are_accepted(self):
+        from assistant import images
+        self.assertEqual(images.check(PNG)["media_type"], "image/png")
+        bad = [{"media_type": "image/png", "data": _b64.b64encode(b"GIF89a....").decode()},   # wrong type
+               {"media_type": "image/svg+xml", "data": PNG["data"]},                          # not allowed
+               {"media_type": "image/png", "data": "not base64!"},
+               {"media_type": "image/png", "data": "A" * (images.MAX_BYTES * 2)},
+               "x", None]
+        for b in bad:
+            with self.subTest(b=str(b)[:40]), self.assertRaises(images.BadImage):
+                images.check(b)
+        for t in ["javascript:alert(1)", "data:image/svg+xml;base64,AAAA", "x" * 100]:
+            with self.assertRaises(images.BadImage):
+                images.check_thumb(t)
+
+    def test_picture_reaches_a_model_that_can_see(self):
+        self.hooks.privacy = lambda f: True
+        s = self.session()                          # stands in for Claude
+        s.ask("what is this?", [PNG], [THUMB])
+        sent = s.agent.backend.seen[-1]
+        self.assertEqual(sent["images"][0]["media_type"], "image/png")
+        self.assertEqual(s.chat["transcript"][0]["images"], [THUMB])
+        again = self.store.load(s.chat["id"])       # saved and valid on disk
+        self.assertEqual(again["transcript"][0]["images"], [THUMB])
+
+    def test_model_without_vision_refuses_clearly(self):
+        s = self.session("ollama:qwen3-coder:30b")
+        s.agent.backend.supports_images = lambda: False
+        with self.assertRaises(agent_mod.ImagesUnsupported) as e:
+            s.ask("what is this?", [PNG], [THUMB])
+        self.assertIn("can't look at pictures", str(e.exception))
+        self.assertEqual(s.agent.history, [])
+
+    def test_cloud_asks_before_sending_a_picture(self):
+        asked = []
+        self.hooks.privacy = lambda f: asked.append(f) or False
+        s = self.session()
+        reply = s.ask("read this card", [PNG], [THUMB])
+        self.assertIn("Not sent", reply)
+        self.assertIn("picture", asked[0][0]["kind"])
+        self.assertIsNone(s.agent.backend.seen)     # the model got nothing
+
+    def test_api_formats_and_only_recent_pictures_resent(self):
+        h = []
+        for i in range(5):
+            h += [{"role": "user", "text": f"pic {i}", "images": [PNG]}, {"role": "assistant", "text": "ok"}]
+        claude = agent_mod.ClaudeBackend.to_api(h)
+        with_img = [m for m in claude if m["role"] == "user" and isinstance(m["content"], list)
+                    and any(b.get("type") == "image" for b in m["content"])]
+        self.assertEqual(len(with_img), 3)
+        self.assertEqual(with_img[0]["content"][0]["source"],
+                         {"type": "base64", "media_type": "image/png", "data": PNG["data"]})
+        self.assertIn("not sent again", claude[0]["content"])
+        ollama = agent_mod.OllamaBackend.to_api(h)
+        self.assertEqual(sum("images" in m for m in ollama), 3)
+        self.assertEqual(ollama[-2]["images"], [PNG["data"]])
+
+    def test_saved_history_with_bad_picture_is_rejected(self):
+        with self.assertRaises(ValueError):
+            agent_mod.check_history([{"role": "user", "text": "x", "images": [{"media_type": "image/png", "data": "AAAA"}]}])
+
+
+class ChatOrganisation(Base):
+    def make(self, title, days_ago=0, pinned=False):
+        s = self.session()
+        s.ask(title)
+        if days_ago or pinned:
+            path = self.store.root / f"{s.chat['id']}.json"
+            chat = json.loads(path.read_text())
+            when = (datetime.datetime.now() - datetime.timedelta(days=days_ago)).isoformat(timespec="seconds")
+            chat.update(updated=when, pinned=pinned)
+            path.write_text(json.dumps(chat))
+        return s.chat["id"]
+
+    def test_search_finds_words_in_titles_and_messages(self):
+        a = self.make("install vlc player")
+        self.make("check disk space")
+        hits = self.store.search("answer VLC")      # "answer #1" is in the reply, VLC in the title
+        self.assertEqual([h["id"] for h in hits], [a])
+        self.assertEqual(self.store.search("nothing like this"), [])
+        self.assertEqual(self.store.search("   "), [])
+
+    def test_list_is_cached_but_sees_changes(self):
+        self.make("one")
+        self.assertEqual(len(self.store.list()), 1)
+        with mock.patch.object(json, "loads", side_effect=AssertionError("re-read")):
+            self.assertEqual(len(self.store.list()), 1)      # unchanged files are not read again
+        b = self.make("two")
+        self.assertEqual(len(self.store.list()), 2)
+        self.store.delete(b)
+        self.assertEqual(len(self.store.list()), 1)
+
+    def test_rename_and_pin_keep_the_position_and_the_open_chat_saving(self):
+        s = self.session()
+        s.ask("first")
+        before = self.store.list()[0]["updated"]
+        s.update_meta(s.chat["id"], title="  My   chat ", pinned=True)
+        item = self.store.list()[0]
+        self.assertEqual((item["title"], item["pinned"], item["updated"]), ("My chat", True, before))
+        s.ask("second")                              # no "changed in another window" copy
+        self.assertEqual(len(self.store.list()), 1)
+        self.assertEqual(self.notices, [])
+        with self.assertRaises(ValueError):
+            s.update_meta(s.chat["id"], title="   ")
+
+    def test_retention_keeps_pinned_and_open_chats(self):
+        old = self.make("old", days_ago=100)
+        pinned = self.make("old but pinned", days_ago=400, pinned=True)
+        recent = self.make("recent", days_ago=10)
+        self.assertEqual(self.store.prune(0), 0)                      # "never"
+        self.assertEqual(self.store.prune(90), 1)
+        ids = {c["id"] for c in self.store.list()}
+        self.assertEqual(ids, {pinned, recent})
+        self.assertNotIn(old, ids)
+        self.assertEqual(self.store.prune(5, keep=recent), 0)
+
+    def test_settings_are_kept_together(self):
+        history.save_setting("retention_days", 90)
+        history.remember_model("ollama:qwen3-coder:30b")
+        self.assertEqual(history.retention_days(), 90)
+        self.assertEqual(history.default_model(), "ollama:qwen3-coder:30b")
+        history.save_setting("retention_days", 7)                    # not an offered choice
+        self.assertEqual(history.retention_days(), 0)
+
+    def test_web_messages(self):
+        from assistant import web
+        self.make("install vlc player")
+        with mock.patch.object(web, "list_models", return_value=FAKE_MODELS):
+            app = web.create_app("claude", 8765, "tok", store=self.store)
+        client = TestClient(app, base_url="http://127.0.0.1:8765")
+        with client.websocket_connect("ws://127.0.0.1:8765/ws?t=tok",
+                                      headers={"origin": "http://127.0.0.1:8765"}) as ws:
+            def until(kind):
+                while (m := ws.receive_json())["type"] != kind:
+                    pass
+                return m
+            st = until("status")
+            self.assertEqual((st["retention_days"], st["pictures"]), (0, True))
+            ws.send_json({"type": "search_chats", "q": "vlc"})
+            self.assertEqual(len(until("search_results")["items"]), 1)
+            cid = self.store.list()[0]["id"]
+            ws.send_json({"type": "pin_chat", "id": cid, "pinned": True})
+            self.assertTrue(until("chats")["items"][0]["pinned"])
+            ws.send_json({"type": "rename_chat", "id": cid, "title": "VLC"})
+            self.assertEqual(until("chats")["items"][0]["title"], "VLC")
+            ws.send_json({"type": "retention", "days": 13})           # not offered: ignored
+            until("chats")
+            self.assertEqual(until("status")["retention_days"], 0)
+            ws.send_json({"type": "retention", "days": 30})
+            until("chats")
+            self.assertEqual(until("status")["retention_days"], 30)
+            ws.send_json({"type": "ask", "text": "", "images": [PNG] * 5})
+            self.assertIn("at most", until("error")["text"])

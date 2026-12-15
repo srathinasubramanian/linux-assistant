@@ -6,21 +6,25 @@
 #   ./install.sh --locked        use the exact versions in requirements-lock.txt
 #   ./install.sh --no-launcher   don't create ~/.local/bin/linux-assistant
 #   ./install.sh --yes           install missing system packages without asking (uses sudo)
+#   ./install.sh --no-setup      skip the guided model setup at the end (run it later with
+#                                linux-assistant --setup)
 #   ./install.sh --uninstall     remove the launcher and .venv (your chats and settings stay)
 #
-# Safe to run again: it reuses what is already there. It never reads or writes your API key.
+# Safe to run again: it reuses what is already there. API keys are only handled by the guided
+# setup at the end, which asks for them (hidden), checks them and saves them to .env (chmod 600).
 set -euo pipefail
 
 cd "$(dirname "$(readlink -f "$0")")"
 PROJECT="$PWD"
 
-VOICE=0 LOCKED=0 LAUNCHER=1 YES=0 UNINSTALL=0
+VOICE=0 LOCKED=0 LAUNCHER=1 YES=0 UNINSTALL=0 SETUP=1
 for arg in "$@"; do
   case "$arg" in
     --voice) VOICE=1 ;;
     --locked) LOCKED=1 ;;
     --no-launcher) LAUNCHER=0 ;;
     --yes|-y) YES=1 ;;
+    --no-setup) SETUP=0 ;;
     --uninstall) UNINSTALL=1 ;;
     -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $arg (see ./install.sh --help)" >&2; exit 2 ;;
@@ -195,22 +199,18 @@ if [ "$LAUNCHER" = 1 ]; then
   fi
 fi
 
-# --- What's left for the user --------------------------------------------------------------------
-echo
-say "Done. Next steps:"
+# --- Models: guided setup ------------------------------------------------------------------------
 cmd="linux-assistant"; [ "$LAUNCHER" = 1 ] || cmd="$PROJECT/.venv/bin/linux-assistant"
-if command -v ollama >/dev/null 2>&1; then
-  ok "Ollama found. For a local model with tool support:  ollama pull qwen3-coder:30b  (or a smaller one, see docs/INSTALL.md)"
-else
-  echo "  • Local models (private, free): install Ollama from https://ollama.com, then: ollama pull qwen3-coder:30b"
-fi
-if [ -n "${ANTHROPIC_API_KEY:-}" ] || [ -s .env ]; then
-  ok "An Anthropic API key is configured (environment or .env)"
-else
-  echo "  • Claude models (cloud): cp .env.example .env && chmod 600 .env, then put your key in .env"
-fi
 command -v pkexec >/dev/null 2>&1 || warn "pkexec (polkit) not found: admin tasks will give you commands to run yourself"
 echo
-echo "  Start:   $cmd            (terminal)"
-echo "           $cmd --web      (browser UI)"
-echo "  Guide:   docs/USAGE.md   Safety: docs/SAFETY.md"
+if [ "$SETUP" = 1 ] && [ -t 0 ] && [ -t 1 ]; then
+  say "Installed. Now let's set up the AI models."
+  "$PROJECT/.venv/bin/linux-assistant" --setup || warn "Setup didn't finish. Run it again any time:  $cmd --setup"
+else
+  say "Installed. Next, set up the AI models (a local model and/or a cloud API key):"
+  echo "      $cmd --setup"
+  echo
+  echo "  Start:   $cmd            (terminal)"
+  echo "           $cmd --web      (browser UI)"
+  echo "  Guide:   docs/USAGE.md   Safety: docs/SAFETY.md"
+fi

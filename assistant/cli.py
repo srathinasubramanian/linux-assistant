@@ -21,6 +21,7 @@ HELP = """Commands:
   /history          list saved chats
   /open N           continue saved chat number N from /history
   /delete N         delete saved chat number N
+  /sudo             turn password sudo on or off for this session (asks you to accept the risk)
   /hints            show or hide the command hints above the prompt
   /quit             exit"""
 
@@ -56,6 +57,83 @@ def show_transcript(transcript: list, last: int = 6) -> None:
         print(f"{who} {fmt(e['text'])}")
 
 
+def tty_password(prompt: str) -> str | None:
+    """Read a password from the controlling terminal with echo off. None if there is no terminal
+    or the user pressed Ctrl+C / Ctrl+D. Never reads piped stdin."""
+    import termios
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        return None
+    try:
+        old = termios.tcgetattr(fd)
+        new = termios.tcgetattr(fd)
+        new[3] &= ~(termios.ECHO | termios.ECHONL)
+        os.write(fd, prompt.encode())
+        termios.tcsetattr(fd, termios.TCSAFLUSH, new)
+        data = bytearray()
+        try:
+            while not data.endswith(b"\n"):
+                chunk = os.read(fd, 1024)
+                if not chunk:
+                    return None
+                data += chunk
+        finally:
+            termios.tcsetattr(fd, termios.TCSAFLUSH, old)
+            os.write(fd, b"\n")
+        return data.decode(errors="replace").rstrip("\r\n") or None
+    except (OSError, termios.error, KeyboardInterrupt):
+        return None
+    finally:
+        os.close(fd)
+
+
+def sudo_password(command: str, warning: str) -> str | None:
+    print(f"\n{RED}{BOLD}⚠ Root access requested{RESET} for this command:")
+    print(f"  {CYAN}{visible(command)}{RESET}")
+    print(f"{RED}{BOLD}⚠ YOU ARE TAKING THE RISK of allowing sudo (root) access to this computer.{RESET}")
+    print(f"{YELLOW}{visible(warning)}{RESET}")
+    pw = tty_password(f"{RED}{BOLD}sudo password (Enter alone cancels): {RESET}")
+    if not pw:
+        print(f"{DIM}Cancelled: not run.{RESET}")
+    return pw
+
+
+def privacy_check(findings: list) -> bool:
+    """Personal data is about to go to the cloud model: show it (masked) and send only if the
+    user types 'send'."""
+    print(f"\n{RED}{BOLD}⚠ STOPPED: this looks like personal data, about to be sent to the cloud "
+          f"model's provider:{RESET}")
+    for f in findings:
+        print(f"  {RED}•{RESET} {BOLD}{visible(f['kind'])}{RESET} {DIM}{visible(f['masked'])}{RESET}"
+              f"\n    in {visible(f['where'])}")
+    print(f"{YELLOW}Once sent it leaves this computer and can't be taken back. If you didn't mean to "
+          f"share it, don't send it (or switch to a local model with /local).{RESET}")
+    a = tty_input(f"{RED}{BOLD}Type 'send' to send it anyway, on purpose (anything else holds it "
+                  f"back): {RESET}")
+    ok = a is not None and a.strip().lower() == "send"
+    print("Sending it as you asked." if ok else "Held back: not sent.")
+    return ok
+
+
+def toggle_sudo(executor) -> None:
+    from .tools import SUDO_DISCLAIMER
+    if executor.sudo_enabled:
+        executor.sudo_enabled = False
+        print("Password sudo is off. Administrator tasks go back to pkexec.")
+        return
+    print(f"\n{RED}{BOLD}⚠ Turn on password sudo for this session?{RESET}")
+    print(f"{RED}{BOLD}⚠ YOU ARE TAKING THE RISK of allowing sudo (root) access to this computer.{RESET}")
+    print(f"{YELLOW}{SUDO_DISCLAIMER}{RESET}")
+    a = tty_input(f"{RED}{BOLD}Type 'I accept the risk' to turn it on (anything else cancels): {RESET}")
+    if a is not None and a.strip().lower() == "i accept the risk":
+        executor.sudo_enabled = True
+        print(f"{RED}{BOLD}Password sudo is ON for this session.{RESET} You'll be asked for your "
+              f"password for each command that needs it. /sudo turns it off.")
+    else:
+        print("Not turned on.")
+
+
 def tty_input(prompt: str) -> str | None:
     """Read a line from the controlling terminal only, never from piped stdin, so approvals
     must come from a person at the keyboard. None if there is no terminal.
@@ -85,7 +163,7 @@ def tty_input(prompt: str) -> str | None:
 # --- Line editing: arrow keys, history of earlier requests, Tab completion of /commands --------
 
 COMMANDS = ["/models", "/model ", "/claude", "/local", "/voice", "/new", "/history", "/open ",
-            "/delete ", "/hints", "/help", "/quit"]
+            "/delete ", "/sudo", "/hints", "/help", "/quit"]
 HISTORY_LINES = 1000
 
 
@@ -203,7 +281,7 @@ def cloud_consent(summary: dict, label: str) -> str | None:
     print(f"\n{YELLOW}{BOLD}Send local tool output to {label}?{RESET}")
     print(f"  So far this chat's {summary['results']} tool results ({summary['chars']} characters of "
           f"command output and file contents) stayed on this machine. Switching sends them to "
-          f"Anthropic; recognisable secrets are redacted.")
+          f"the cloud provider; recognisable secrets are redacted.")
     for item in summary["items"]:
         print(f"  {CYAN}{visible(item)}{RESET}")
     if summary["more"]:
@@ -214,7 +292,7 @@ def cloud_consent(summary: dict, label: str) -> str | None:
 
 
 CLOUD_NOTE = ("While a cloud model is selected, the output of commands it runs and files it reads "
-              "is sent to Anthropic (recognisable secrets are redacted).")
+              "is sent to that model's provider (recognisable secrets are redacted).")
 
 
 def event(kind: str, payload: dict) -> None:
@@ -243,12 +321,32 @@ def main() -> None:
     ap.add_argument("--voice", action="store_true", help="speak replies and accept spoken requests")
     ap.add_argument("--web", action="store_true", help="start the web UI instead of the terminal chat")
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--new-key", action="store_true",
+                    help="with --web: replace the web UI's key (if the old one leaked)")
+    ap.add_argument("--no-browser", action="store_true",
+                    help="with --web: don't open a browser; print the link instead")
+    ap.add_argument("--setup", action="store_true",
+                    help="guided setup: download a local model and/or add cloud API keys")
     ap.add_argument("request", nargs="*", help="run one request and exit")
     args = ap.parse_args()
 
+    if args.setup:
+        from .setup import run
+        sys.exit(run())
+    if not args.request and not args.model and not args.backend and sys.stdin.isatty():
+        from . import setup
+        if setup.needs_setup():
+            print(f"{BOLD}No AI model is set up yet.{RESET} The guided setup helps you download a "
+                  "local model and/or add a cloud API key.")
+            if (tty_input("Run it now? [Y/n] ") or "y").strip().lower() in ("y", "yes"):
+                setup.run()
+                if args.web:
+                    print()
+
     if args.web:
         from .web import serve
-        serve(args.model or args.backend, args.port)
+        serve(args.model or args.backend, args.port, new_key=args.new_key,
+              browser=not args.no_browser)
         return
 
     from .agent import list_models
@@ -257,7 +355,8 @@ def main() -> None:
     from .agent import CloudConsentNeeded
     from .voice import VoiceUnavailable
     session = Session(store, args.model or args.backend or default_model(),
-                      Hooks(approve=approve, event=event), voice=args.voice)
+                      Hooks(approve=approve, event=event, password=sudo_password,
+                            privacy=privacy_check), voice=args.voice)
     agent = session.agent
     listed: list = []
     models: list = []
@@ -283,6 +382,9 @@ def main() -> None:
         try:
             if hints:
                 print(f"\n{DIM}{HINTS}{RESET}", end="")
+            if getattr(getattr(agent, "executor", None), "sudo_enabled", False):
+                print(f"\n{RED}{BOLD}[SUDO ON]{RESET} {DIM}password sudo for this session · "
+                      f"/sudo turns it off{RESET}", end="")
             prompt = f"\n{GREEN}{BOLD}you>{RESET} "
             if agent.voice and mic:
                 prompt = f"\n{GREEN}{BOLD}you>{RESET} {DIM}(Enter to talk){RESET} "
@@ -327,7 +429,7 @@ def main() -> None:
                 current = agent.backend.spec
                 for i, m in enumerate(models, 1):
                     if i == 1 or m["group"] != models[i - 2]["group"]:
-                        print(f"{DIM}{'Cloud (Claude API)' if m['group'] == 'cloud' else 'Local (Ollama)'}{RESET}")
+                        print(f"{DIM}{'Cloud (sent to the provider)' if m['group'] == 'cloud' else 'Local (Ollama)'}{RESET}")
                     mark = f"{GREEN}●{RESET}" if m["spec"] == current else " "
                     print(f"  {mark} {BOLD}{i:>2}{RESET}  {m['label']}")
                 print(f"{DIM}/model N to switch; the chat continues with the new model{RESET}")
@@ -402,6 +504,8 @@ def main() -> None:
                     print(f"{DIM}Press Enter on an empty line to talk.{RESET}" if mic else
                           f"{YELLOW}Replies will be spoken, but there is no microphone: "
                           f"{voice.microphone_help()}{RESET}")
+            elif cmd == "sudo":
+                toggle_sudo(agent.executor)
             elif cmd == "hints":
                 hints = not hints
                 print(f"Command hints {'on' if hints else 'off'}.")

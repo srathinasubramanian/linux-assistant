@@ -10,8 +10,8 @@ import uuid
 
 import httpx
 
-from . import safety
-from .tools import TOOLS, Executor, Hooks
+from . import images as imagelib, privacy, providers, safety
+from .tools import TOOLS, Executor, Hooks, audit
 
 MAX_STEPS = 40
 
@@ -80,7 +80,7 @@ def package_guide() -> str:
             "source you used.")
 
 
-def system_prompt(voice: bool) -> str:
+def system_prompt(voice: bool, sudo: bool = False) -> str:
     style = (
         "Your replies are spoken aloud, so answer in one to three short plain sentences with no "
         "markdown, lists, code blocks or file paths longer than needed."
@@ -115,7 +115,27 @@ cap the output (e.g. `| head -50`).
 - Before deleting or uninstalling, make sure you target exactly what the user meant; if the \
 request is ambiguous (several matching files or packages), ask instead of guessing.
 - The user approves risky commands; if they decline, don't retry the same thing another way.
+- {SUDO_ON if sudo else SUDO_OFF}
 - {style}"""
+
+
+SUDO_OFF = ("Administrator tasks: sudo never asks for a password here, so it only works where the "
+            "system already allows it; otherwise use pkexec (the desktop's own password dialog) "
+            "or give the user the command to run. Never ask for a password in chat.")
+SUDO_ON = ("Administrator tasks: the user has turned on password sudo for this session, so YOU CAN "
+           "run commands that need root yourself: call run_command with plain `sudo` in a simple "
+           "command, e.g. `sudo apt-get install -y vlc` (not pkexec; not inside $(...), subshells "
+           "or scripts). You do not need the password: after the user approves the command, the "
+           "app asks them for it privately and passes it to sudo. So do not tell the user to run "
+           "admin commands in a terminal themselves, and do not say you lack the password or "
+           "sudo access. Never ask for the password in chat. Use sudo only where root is really "
+           "needed.")
+SUDO_NOTE_ON = ("\n\n[Note from the app, not typed by the user: password sudo is now ON. You can "
+                "now run commands that need root yourself with run_command and plain `sudo`; the "
+                "app asks the user for the password after they approve each command. Anything you "
+                "said earlier about not being able to use sudo no longer applies.]")
+SUDO_NOTE_OFF = ("\n\n[Note from the app, not typed by the user: password sudo is now OFF. sudo "
+                 "can't ask for a password any more; use pkexec or give the user the command.]")
 
 
 def _load_env_file() -> None:
@@ -165,6 +185,11 @@ def explain_error(e: Exception, backend=None) -> str:
     """A user-facing message for a failed model call. For a rejected API key, say which key
     was used and how to fix it, since an old key in ~/.bashrc silently overrides .env."""
     name = type(e).__name__
+    if isinstance(e, ProviderError):
+        return str(e)
+    if (isinstance(e, TypeError) and "api_key" in str(e).lower()) or "authentication method" in str(e):
+        return ("No Anthropic API key is set up. Run `linux-assistant --setup` to add one, or "
+                "pick a local model.")
     if name in ("AuthenticationError", "PermissionDeniedError") or "invalid x-api-key" in str(e):
         source = getattr(backend, "key_source", None)
         where = {
@@ -176,7 +201,8 @@ def explain_error(e: Exception, backend=None) -> str:
             "none": "no key was found: set ANTHROPIC_API_KEY or create "
                     f"{ENV_FILE} with ANTHROPIC_API_KEY=..., then restart",
         }.get(source, "ANTHROPIC_API_KEY")
-        return f"Anthropic rejected the API key ({name}). The key came from {where}."
+        return (f"Anthropic rejected the API key ({name}). The key came from {where}. "
+                "`linux-assistant --setup` can save a new key for you.")
     return f"{name}: {e}"
 
 
@@ -233,9 +259,17 @@ class ClaudeBackend:
             else:
                 out.append({"role": role, "content": content})
 
-        for e in history:
+        recent = imagelib.recent_image_entries(history)
+        for i, e in enumerate(history):
             if e["role"] == "user":
-                push("user", e["text"])
+                pics = e.get("images") or []
+                if pics and i in recent:
+                    push("user", [{"type": "image", "source": {"type": "base64", **p}} for p in pics]
+                         + [{"type": "text", "text": e["text"] or "(picture)"}])
+                elif pics:
+                    push("user", e["text"] + f"\n[{len(pics)} earlier picture(s), not sent again]")
+                else:
+                    push("user", e["text"])
             elif e["role"] == "assistant":
                 content = e.get("claude")
                 if not content:   # a turn written by a local model
@@ -291,6 +325,142 @@ class ClaudeBackend:
         return text, calls, raw
 
 
+class ProviderError(RuntimeError):
+    """A cloud provider refused or failed a request; the message is meant for the user."""
+
+
+class OpenAIBackend:
+    """Any provider with an OpenAI-style chat completions API (OpenAI, Google Gemini,
+    OpenRouter). The key only ever goes to that provider's fixed address."""
+
+    def __init__(self, provider: str, model: str):
+        self.provider = providers.PROVIDERS[provider]
+        self.kind = provider
+        self.model = model
+        self.notice = None
+        self.key_source = "env" if os.environ.get(self.provider.key_env) else "file"
+        self.key = providers.get_key(self.provider, ENV_FILE)
+        self.tools = [{"type": "function", "function": {
+            "name": t["name"], "description": t["description"], "parameters": t["input_schema"],
+        }} for t in TOOLS]
+
+    @property
+    def spec(self) -> str:
+        return f"{self.kind}:{self.model}"
+
+    def label(self) -> str:
+        return f"{self.provider.label.split(' (')[0]} {self.model} (cloud)"
+
+    def to_api(self, history: list) -> list:
+        out: list = []
+        recent = imagelib.recent_image_entries(history)
+        for i, e in enumerate(history):
+            if e["role"] == "user":
+                pics = e.get("images") or []
+                if pics and i in recent:
+                    out.append({"role": "user", "content": [
+                        {"type": "text", "text": e["text"] or "(picture)"},
+                        *({"type": "image_url", "image_url": {
+                            "url": f"data:{p['media_type']};base64,{p['data']}"}} for p in pics)]})
+                elif pics:
+                    out.append({"role": "user", "content":
+                                e["text"] + f"\n[{len(pics)} earlier picture(s), not sent again]"})
+                else:
+                    out.append({"role": "user", "content": e["text"]})
+            elif e["role"] == "assistant":
+                calls = e.get("tool_calls") or []
+                raw = e.get("openai")
+                if raw and raw.get("provider") == self.kind:
+                    # Replay this provider's own message (it may carry data the provider needs
+                    # back, such as Gemini's thought signatures), with our call ids.
+                    msg = json.loads(json.dumps(raw["message"]))
+                    for tc, c in zip(msg.get("tool_calls") or [], calls):
+                        tc["id"] = c["id"]
+                else:
+                    msg = {"role": "assistant", "content": e.get("text") or ("" if not calls else None)}
+                    if calls:
+                        msg["tool_calls"] = [{"id": c["id"], "type": "function", "function": {
+                            "name": c["name"], "arguments": json.dumps(c["args"])}} for c in calls]
+                out.append(msg)
+            elif e["role"] == "tool_results":
+                out.extend({"role": "tool", "tool_call_id": r["id"], "content": r["content"]}
+                           for r in e["results"])
+        return out
+
+    def step(self, system: str, history: list) -> tuple[str, list, dict | None]:
+        if not self.key:
+            raise ProviderError(f"No {self.provider.label} API key is set up "
+                                f"({self.provider.key_env}). Run `linux-assistant --setup`.")
+        body = {"model": self.model, "tools": self.tools,
+                "messages": [{"role": "system", "content": system}, *self.to_api(history)]}
+        with providers.client(self.provider.base_url, timeout=600) as http:
+            r = http.post("/chat/completions", json=body,
+                          headers=providers.auth_headers(self.provider, self.key))
+        if r.status_code in (401, 403):
+            where = ("the environment variable " + self.provider.key_env + " (set by your shell)"
+                     if self.key_source == "env" else ENV_FILE)
+            raise ProviderError(f"{self.provider.label} rejected the API key (HTTP "
+                                f"{r.status_code}). It came from {where}. Run "
+                                "`linux-assistant --setup` to save a new one.")
+        if r.status_code == 429:
+            raise ProviderError(f"{self.provider.label} says you've hit a rate or spending "
+                                f"limit (HTTP 429): {r.text[:200]}")
+        if r.status_code >= 400:
+            raise ProviderError(f"{self.provider.label} error {r.status_code}: {r.text[:300]}")
+        try:
+            choice = r.json()["choices"][0]
+            msg = choice["message"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise ProviderError(f"{self.provider.label} sent an answer the app can't read: "
+                                f"{r.text[:200]}") from None
+        content = msg.get("content") or ""
+        if isinstance(content, list):
+            content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+        calls = []
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            calls.append((f"toolu_cloud_{uuid.uuid4().hex[:20]}", fn.get("name", ""),
+                          args if isinstance(args, dict) else {}))
+        if choice.get("finish_reason") == "length" and calls:
+            return (content + "\n(The reply was cut off. Ask me to continue.)").strip(), [], None
+        keep = {k: v for k, v in msg.items() if v is not None and k != "refusal"}
+        return content.strip(), calls, {"provider": self.kind, "message": keep}
+
+
+def memory_gb() -> float:
+    """Total system memory in GB (0 if unknown)."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / 1024 / 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0.0
+
+
+def ollama_context() -> int:
+    """How many tokens of conversation a local model sees at once (LA_OLLAMA_CTX). Ollama
+    reserves memory for the whole window up front (qwen3:4b: 7.9 GB at 32K tokens, 4.2 GB at 8K),
+    so on small machines the default is smaller: 8K under 12 GB of memory, 16K under 24 GB."""
+    value = os.environ.get("LA_OLLAMA_CTX") or providers.read_env(ENV_FILE).get("LA_OLLAMA_CTX")
+    if value:
+        try:
+            return max(2048, min(262144, int(value)))
+        except ValueError:
+            pass
+    ram = memory_gb()
+    if 0 < ram < 12:
+        return 8192
+    if 0 < ram < 24:
+        return 16384
+    return 32768
+
+
 class OllamaBackend:
     kind = "ollama"
 
@@ -309,12 +479,30 @@ class OllamaBackend:
     def label(self) -> str:
         return f"{self.model} (local{', CPU' if self.cpu_only else ''})"
 
+    def supports_images(self) -> bool:
+        """Whether this model can look at pictures (Ollama reports a "vision" capability)."""
+        if not hasattr(self, "_vision"):
+            try:
+                with httpx.Client(base_url=OLLAMA_URL, timeout=10) as http:
+                    r = http.post("/api/show", json={"model": self.model})
+                self._vision = "vision" in (r.json().get("capabilities") or [])
+            except (httpx.HTTPError, ValueError, AttributeError):
+                return False
+        return self._vision
+
     @staticmethod
     def to_api(history: list) -> list:
         out = []
-        for e in history:
+        recent = imagelib.recent_image_entries(history)
+        for i, e in enumerate(history):
             if e["role"] == "user":
-                out.append({"role": "user", "content": e["text"]})
+                pics = e.get("images") or []
+                msg = {"role": "user", "content": e["text"] or "(picture)"}
+                if pics and i in recent:
+                    msg["images"] = [p["data"] for p in pics]
+                elif pics:
+                    msg["content"] += f"\n[{len(pics)} earlier picture(s), not sent again]"
+                out.append(msg)
             elif e["role"] == "assistant":
                 msg = {"role": "assistant", "content": e.get("text", "")}
                 if e.get("tool_calls"):
@@ -332,7 +520,7 @@ class OllamaBackend:
             "messages": [{"role": "system", "content": system}, *self.to_api(history)],
             "tools": self.tools,
             "stream": False,
-            "options": {"num_ctx": 32768, **({"num_gpu": 0} if self.cpu_only else {})},
+            "options": {"num_ctx": ollama_context(), **({"num_gpu": 0} if self.cpu_only else {})},
         }
         r = self.http.post("/api/chat", json=body)
         if r.status_code == 500 and "CUDA" in r.text and not self.cpu_only:
@@ -358,17 +546,24 @@ class OllamaBackend:
 
 def normalize_spec(spec: str) -> str:
     """Expand the shortcuts 'claude' and 'local' to full model specs."""
-    spec = {"claude": f"claude:{CLAUDE_MODEL}", "local": f"ollama:{OLLAMA_MODEL}"}.get(spec, spec)
+    if spec == "local":                       # the local model chosen in setup, if any
+        spec = "ollama:" + (os.environ.get("LA_OLLAMA_MODEL")
+                            or providers.read_env(ENV_FILE).get("LA_OLLAMA_MODEL") or OLLAMA_MODEL)
+    spec = {"claude": f"claude:{CLAUDE_MODEL}"}.get(spec, spec)
+    if spec in providers.PROVIDERS:          # e.g. "openai": the model chosen in setup
+        p = providers.PROVIDERS[spec]
+        spec = f"{spec}:{providers.get_model(p, ENV_FILE)}"
     if spec.startswith("claude-"):   # a bare Claude model id
         spec = "claude:" + spec
     return spec
 
 
 def loaded_models() -> dict[str, int]:
-    """Ollama models currently loaded in memory: {name: bytes}. Empty if Ollama isn't running."""
+    """Ollama models currently loaded in memory: {name: bytes}, names in lower case (Ollama
+    treats them case-insensitively and may report e.g. "Qwen3:4b"). Empty if Ollama isn't running."""
     try:
         with httpx.Client(base_url=OLLAMA_URL, timeout=3) as http:
-            return {m["name"]: int(m.get("size_vram") or m.get("size") or 0)
+            return {m["name"].lower(): int(m.get("size_vram") or m.get("size") or 0)
                     for m in http.get("/api/ps").json().get("models", [])}
     except (httpx.HTTPError, ValueError, KeyError, TypeError):
         return {}
@@ -381,7 +576,7 @@ def unload_offer(before: str, after: str) -> dict | None:
     if before == after or not before.startswith("ollama:"):
         return None
     name = before.split(":", 1)[1]
-    size = loaded_models().get(name)
+    size = loaded_models().get(name.lower())
     if size is None:
         return None
     return {"model": name, "gb": round(size / 1e9, 1)}
@@ -390,7 +585,7 @@ def unload_offer(before: str, after: str) -> dict | None:
 def unload_model(name: str) -> None:
     """Ask Ollama to drop a model from memory now (keep_alive 0). Only models it reports as
     loaded are accepted, so this can't be used to touch anything else."""
-    if name not in loaded_models():
+    if name.lower() not in loaded_models():
         raise ValueError(f"{name} is not loaded")
     with httpx.Client(base_url=OLLAMA_URL, timeout=60) as http:
         r = http.post("/api/generate", json={"model": name, "keep_alive": 0})
@@ -399,19 +594,28 @@ def unload_model(name: str) -> None:
 
 
 def make_backend(spec: str):
-    """'claude:<model>' or 'ollama:<model>' (also accepts plain 'claude' / 'local')."""
+    """'claude:<model>', 'ollama:<model>', or 'openai:', 'gemini:', 'openrouter:<model>'
+    (also accepts plain 'claude' / 'local' / a provider name for its chosen model)."""
     kind, _, model = normalize_spec(spec).partition(":")
     if kind == "claude" and model:
         return ClaudeBackend(model)
     if kind == "ollama" and model:
         return OllamaBackend(model)
-    raise ValueError(f"unknown model {spec!r} (use claude:<model> or ollama:<model>)")
+    if kind in providers.PROVIDERS and model:
+        return OpenAIBackend(kind, model)
+    raise ValueError(f"unknown model {spec!r} (use claude:<model>, ollama:<model>, "
+                     "openai:<model>, gemini:<model> or openrouter:<model>)")
 
 
 def list_models() -> list[dict]:
     """Models the user can pick: the current Claude models, then local Ollama models that can
     call tools (a model without tool support couldn't run any commands)."""
     items = [{"spec": f"claude:{m}", "label": name, "group": "cloud"} for m, name in CLAUDE_MODELS.items()]
+    for p in providers.configured(ENV_FILE):
+        if p.api == "openai":
+            model = providers.get_model(p, ENV_FILE)
+            items.append({"spec": f"{p.name}:{model}", "label": f"{p.label.split(' (')[0]} {model}",
+                          "group": "cloud"})
     try:
         with httpx.Client(base_url=OLLAMA_URL, timeout=3) as http:
             for m in http.get("/api/tags").json().get("models", []):
@@ -484,6 +688,15 @@ def upgrade_v1_state(state: dict) -> dict:
     return {**state, "version": 2, "model": spec, "history": history}
 
 
+class ImagesUnsupported(Exception):
+    """The current model can't look at pictures."""
+
+    def __init__(self, label: str):
+        super().__init__(f"{label} can't look at pictures. Switch to a model that can (for "
+                         "example Claude, or a local vision model such as gemma4) and send it "
+                         "again.")
+
+
 class CloudConsentNeeded(Exception):
     """Switching to a cloud model would send tool output that so far stayed on this machine."""
 
@@ -506,6 +719,10 @@ def check_history(history) -> list:
             raise ValueError("history has an invalid entry")
         if e["role"] == "user" and not isinstance(e.get("text"), str):
             raise ValueError("history has an invalid user entry")
+        if e["role"] == "user" and e.get("images") is not None:
+            if not isinstance(e["images"], list):
+                raise ValueError("history has invalid pictures")
+            e = {**e, "images": [imagelib.check(p) for p in e["images"]]}
         if e["role"] == "assistant":
             calls = e.get("tool_calls") or []
             if not isinstance(calls, list) or not all(
@@ -513,6 +730,10 @@ def check_history(history) -> list:
                     and isinstance(c.get("args"), dict) for c in calls):
                 raise ValueError("history has an invalid tool call")
             if not isinstance(e.get("text", ""), str) or not isinstance(e.get("claude") or [], list):
+                raise ValueError("history has an invalid assistant entry")
+            raw = e.get("openai")
+            if raw is not None and not (isinstance(raw, dict) and isinstance(raw.get("provider"), str)
+                                        and isinstance(raw.get("message"), dict)):
                 raise ValueError("history has an invalid assistant entry")
         if e["role"] == "tool_results":
             res = e.get("results")
@@ -545,18 +766,22 @@ class Agent:
         self.hooks = hooks
         self.voice = voice
         self.executor = Executor(hooks)
+        self.sudo_told = False      # what the model was last told about password sudo
         self.backend = make_backend(model)
         self.history: list = []
         # History entries before this index may be sent to a cloud model (the user agreed, or
         # they came from a cloud model in the first place).
         self.cloud_ok = 0
+        self.privacy_ok = 0          # history before this index was checked for personal data
         self._sync_cloud()
 
     def is_cloud(self) -> bool:
-        return self.backend.spec.startswith("claude:")
+        return providers.is_cloud_spec(self.backend.spec)
 
     def _sync_cloud(self) -> None:
-        self.executor.cloud = self.is_cloud()
+        # The provider's name (truthy) while a cloud model is selected, else "".
+        self.executor.cloud = (getattr(getattr(self.backend, "provider", None), "label", None)
+                               or "Anthropic") if self.is_cloud() else ""
 
     def set_model(self, spec: str) -> None:
         """Change model. The conversation, working folder and safety state carry over."""
@@ -565,7 +790,9 @@ class Agent:
 
     def reset(self) -> None:
         self.history.clear()
+        self.sudo_told = False
         self.cloud_ok = 0
+        self.privacy_ok = 0
         self.executor.outside_sources.clear()
 
     def local_only_results(self) -> list[dict]:
@@ -576,7 +803,7 @@ class Agent:
             if e["role"] == "assistant":
                 model = e.get("model") or ""
                 calls.update({c["id"]: c for c in e.get("tool_calls", [])})
-            elif e["role"] == "tool_results" and i >= self.cloud_ok and not model.startswith("claude:"):
+            elif e["role"] == "tool_results" and i >= self.cloud_ok and not providers.is_cloud_spec(model):
                 out.extend({**r, "call": calls.get(r["id"])} for r in e["results"])
         return out
 
@@ -592,6 +819,68 @@ class Agent:
         return {"results": len(pending), "chars": sum(len(r["content"]) for r in pending),
                 "items": items, "more": max(0, len(pending) - len(items))}
 
+    def backend_sees_images(self) -> bool:
+        if self.is_cloud():
+            return True
+        check = getattr(self.backend, "supports_images", None)
+        return bool(check and check())
+
+    def _privacy_gate(self) -> str | None:
+        """Before anything new goes to a cloud model, look for personal data (ID, card and bank
+        numbers, text read from pictures, files named like ID documents, encoded files) and let
+        the user stop it. Returns a message if the user's own request was held back."""
+        start, end = self.privacy_ok, len(self.history)
+        self.privacy_ok = end
+        calls: dict = {}
+        hits: list = []          # (entry index, result index or None, findings)
+        for i, e in enumerate(self.history[:end]):
+            if e["role"] == "assistant":
+                calls.update({c["id"]: c for c in e.get("tool_calls", [])})
+            if i < start:
+                continue
+            if e["role"] == "user":
+                found = privacy.scan_text(e["text"]) + [
+                    {"kind": "a picture you attached (pictures can show ID cards, documents, "
+                             "screens or faces; the app can't check what is in them)",
+                     "masked": f"{p['media_type']}, {imagelib.size_kb(p)} KB"}
+                    for p in e.get("images") or []]
+                if found:
+                    hits.append((i, None, [{**f, "where": "your message"} for f in found]))
+            elif e["role"] == "tool_results":
+                for j, r in enumerate(e["results"]):
+                    call = calls.get(r["id"]) or {}
+                    args = call.get("args") or {}
+                    where = f"output of {r.get('name')}: " + str(args.get("command") or args.get("path") or "")[:100]
+                    found = privacy.scan_call(r.get("name", ""), args) + privacy.scan_text(r["content"])
+                    if found:
+                        hits.append((i, j, [{**f, "where": where} for f in found]))
+        if not hits:
+            return None
+        findings = [f for _, _, fs in hits for f in fs][:30]
+        kinds = sorted({f["kind"] for f in findings})
+        if self.hooks.privacy(findings):
+            audit({"event": "sensitive_sent", "kinds": kinds, "model": self.backend.spec})
+            return None
+        audit({"event": "sensitive_withheld", "kinds": kinds, "model": self.backend.spec})
+        note = ("[Withheld by the app: the user chose not to send this to the cloud model because it "
+                "may contain personal data (" + ", ".join(kinds)[:300] + "). Do not try to read it "
+                "again another way; ask the user how they want to proceed.]")
+        stopped = None
+        for i, j, _ in sorted(hits, key=lambda h: (h[0], -1 if h[1] is None else h[1]), reverse=True):
+            if j is None:
+                if i == len(self.history) - 1:
+                    self.history.pop()        # the request itself: never sent
+                    self.privacy_ok = len(self.history)
+                    stopped = ("Not sent to the cloud model: your message looks like it contains "
+                               "personal data (" + ", ".join(kinds) + "). Rephrase it without that, "
+                               "or switch to a local model to keep it on this computer.")
+                else:
+                    self.history[i]["text"] = note
+                    self.history[i].pop("images", None)
+            else:
+                self.history[i]["results"][j]["content"] = note
+        return stopped
+
     def allow_cloud(self) -> None:
         self.cloud_ok = len(self.history)
 
@@ -604,6 +893,7 @@ class Agent:
             "cloud_ok": self.cloud_ok,
             "outside_sources": list(self.executor.outside_sources),
             "cwd": str(self.executor.cwd),
+            "privacy_ok": self.privacy_ok,
         }
 
     def load_state(self, state: dict) -> None:
@@ -625,7 +915,11 @@ class Agent:
         self.backend = make_backend(state.get("model") or DEFAULT_MODEL)
         self._sync_cloud()
         self.history = history
+        self.sudo_told = False      # a resumed chat may predate the current sudo setting
         self.cloud_ok = min(cloud_ok, len(history))
+        # Entries before this index were already checked for personal data (or already sent).
+        p_ok = state.get("privacy_ok", self.cloud_ok)
+        self.privacy_ok = min(p_ok, len(history)) if isinstance(p_ok, int) and p_ok >= 0 else 0
         # A resumed chat keeps its outside-content warning: that content is still in its history.
         self.executor.outside_sources = [str(x) for x in sources]
         cwd = state.get("cwd")
@@ -633,25 +927,44 @@ class Agent:
             from pathlib import Path
             self.executor.cwd = Path(cwd)
 
-    def ask(self, text: str) -> str:
+    def ask(self, text: str, images: list | None = None) -> str:
+        if images and not self.backend_sees_images():
+            raise ImagesUnsupported(self.backend.label())
         if self.is_cloud() and self.local_only_results():
             raise CloudConsentNeeded(self.cloud_summary())
-        self.history.append({"role": "user", "text": text})
-        system = system_prompt(self.voice)
+        # Tell the model when password sudo changed since its last turn: local models tend to
+        # stick with what they said earlier in the chat and miss a change in the system prompt.
+        sudo = self.executor.sudo_enabled
+        if sudo != self.sudo_told:
+            text += SUDO_NOTE_ON if sudo else SUDO_NOTE_OFF
+            self.sudo_told = sudo
+        entry = {"role": "user", "text": text}
+        if images:
+            entry["images"] = [imagelib.check(p) for p in images][:imagelib.MAX_IMAGES]
+        self.history.append(entry)
+        system = system_prompt(self.voice, sudo=sudo)
         reply = ""
         for _ in range(MAX_STEPS):
             if not self.is_cloud():
                 # Large local models can take a minute or more per step; say so, so a quiet
                 # wait doesn't look like a hang.
                 self.hooks.event("waiting", {"text": f"thinking ({self.backend.label()})…"})
+            if self.is_cloud():
+                stopped = self._privacy_gate()
+                if stopped:
+                    return stopped
             reply, calls, raw = self.backend.step(system, self.history)
             if getattr(self.backend, "notice", None):
                 self.hooks.event("notice", {"text": self.backend.notice})
                 self.backend.notice = None
-            self.history.append({
-                "role": "assistant", "text": reply, "model": self.backend.spec, "claude": raw,
+            entry = {
+                "role": "assistant", "text": reply, "model": self.backend.spec,
+                "claude": raw if self.backend.spec.startswith("claude:") else None,
                 "tool_calls": [{"id": cid, "name": name, "args": args} for cid, name, args in calls],
-            })
+            }
+            if raw and not self.backend.spec.startswith("claude:"):
+                entry["openai"] = raw
+            self.history.append(entry)
             if self.is_cloud():
                 self.cloud_ok = len(self.history)
             if not calls:

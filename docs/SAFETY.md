@@ -52,16 +52,64 @@ refused. To report a weakness, see [SECURITY.md](../SECURITY.md).
   needs approval, as does reading files outside the usual folders. Writing to them is refused.
   Commands get a minimal environment, so they never see the assistant's API key or other
   variables from the shell that started it.
-- **Administrator rights without passwords.** The assistant never asks for, stores or passes on
-  your password. `sudo` runs non-interactively, so it only works where the system already allows
-  it; otherwise the assistant uses `pkexec`, which shows your desktop's own password dialog, or gives
-  you the exact command to run in your terminal.
+- **Administrator rights, by default without passwords.** By default the assistant never asks for,
+  stores or passes on your password. `sudo` runs non-interactively, so it only works where the
+  system already allows it; otherwise the assistant uses `pkexec`, which shows your desktop's own
+  password dialog, or gives you the exact command to run in your terminal.
+- **Password sudo (optional, off by default, at your own risk).** You can let approved commands
+  use `sudo` with your password, for one session: the **🔒 Sudo** button in the web UI, or `/sudo`
+  in the terminal. Turning it on shows a disclaimer that **you are taking the risk** of giving the
+  assistant root access, and needs your explicit acceptance (a ticked box, or typing
+  `I accept the risk`). While it is on, the web UI shows a red **🔓 SUDO ON** button and the
+  terminal a red `[SUDO ON]` line. How it is contained:
+  - Each command that uses `sudo` is approved as usual, **then** asks for your password, with the
+    disclaimer again. Cancel, or an empty password, runs nothing.
+  - The password is read hidden (no echo in the terminal, a password field in the web UI) and goes
+    only to sudo: before your command starts, `sudo -v` reads it from a private pipe, which is
+    closed before the command runs, so the command itself cannot read it. It is never shown to
+    the AI model, never written to the chat, the audit log or any file, and is removed from any
+    output where it might appear.
+  - sudo's access is revoked (`sudo -k`) the moment the command finishes. The next command needs
+    the password again. Without a terminal, sudo remembers a password per parent process, so it
+    only ever covers that one command's own shell.
+  - A wrong password runs nothing. The audit log records that password sudo was used (never the
+    password).
+  - It turns off with the same button or `/sudo`, and is never saved: every new start of the app
+    begins with it off.
+  - Limits: `sudo` inside `$(...)`, a subshell or a script runs under a different parent process
+    and so isn't covered (it fails instead of asking). Root can do anything; the approval card is
+    your protection, so read each command. If the conversation contains content from outside
+    this computer, the password prompt says so.
 - **File writes.** New files inside the assistant workspace, `~/LinuxAssistant` (change with
   `LA_WORKSPACE`), are written directly. Every other write needs approval and shows a diff
   (existing files) or the content (new files). Files that run things at login or startup
   (`~/.bashrc`, `~/.profile`, `~/.config/autostart`, systemd user units, ...) get an extra warning.
 - **Limits.** Command output and file reads are capped while they are collected (first and last
   64 KB of each stream, lines over 4 KB cut), so huge output can't exhaust memory.
+
+## Personal data and cloud models
+
+With a local model nothing leaves your computer, so nothing is checked. With a cloud model (Claude,
+OpenAI, Gemini or OpenRouter), before
+each step the app checks everything new that would be sent: your message, and every command
+output or file it read. It stops and shows a red card (web) or a red block (terminal) if it finds:
+
+- a Social Security number, a payment card number (checked with the card checksum), an IBAN;
+- a passport, driver's licence, bank routing or account number, tax ID (EIN/ITIN) or date of birth
+  next to its label ("my passport number is ...", "DOB: ...");
+- text read out of a picture or scan (`tesseract`, `ocrmypdf`, `zbarimg`, ...);
+- the content of a file whose name suggests personal documents (`ssn`, `passport`, `w2`, `1099`,
+  `tax_return`, `bank_statement`, `medical`, `id_card`, ...);
+- a large block of encoded file data (base64), which could be a picture or document;
+- a picture you attached.
+
+What it found is shown masked (`•••••1120`) with where it came from. It is sent only if you
+confirm on purpose: tick "I am sending this on purpose" and click **Send anyway** in the web UI, or
+type `send` in the terminal. Otherwise it is held back: your message is not sent at all, or a
+tool output is replaced with a note telling the model it was withheld. The audit log records what
+kinds of data were sent or withheld, never the data. Each item is checked once; switching a local
+chat to Claude checks the whole chat. The check works on patterns, so it can miss data in unusual
+formats; it is a safety net, not a guarantee.
 
 ## Commands from outside this machine
 
@@ -79,10 +127,15 @@ Only the person at this computer can give the assistant instructions:
 - **Approvals come from a person.** Terminal approvals are read from the terminal device
   (`/dev/tty`), never from piped input; with no terminal, everything is declined. If the web page
   is closed mid-task, pending and later approvals are declined.
-- **Web UI lock-down.** It listens on 127.0.0.1 only and needs the secret key printed at launch
-  (in the URL after `#`, new every launch). It also checks the Origin and Host headers, which
-  blocks other websites and DNS-rebinding tricks. Use `ssh -L 8765:localhost:8765 <host>` to
-  reach it from another computer.
+- **Web UI lock-down: this computer only.** It listens on 127.0.0.1 only, and also refuses any
+  connection that doesn't come from this computer. Every request needs the private key, kept in
+  `~/.local/state/linux-assistant/web_key` (readable only by you, never readable by the
+  assistant, replaced with `--web --new-key`). The app hands it to your browser through a
+  one-time pairing code (used up on first try, expires after 60 seconds), so the key never
+  appears on a command line, and the browser is started without the assistant's environment
+  (so it never inherits the API key). It also checks the Origin and Host headers, which
+  blocks other websites open in your browser and DNS-rebinding tricks. (Someone who can already
+  log in to this computer over SSH could tunnel to it, as they could run anything else.)
 - **Audit log.** Every command run, approved, declined or blocked, plus every suspected
   injection, is recorded in `~/.local/state/linux-assistant/audit.log`.
 

@@ -1,4 +1,6 @@
 """Saved conversations: a store of chat files plus a Session that records and resumes them."""
+from __future__ import annotations
+
 
 import contextlib
 import datetime
@@ -10,7 +12,9 @@ import secrets
 import tempfile
 from pathlib import Path
 
+from . import images as imagelib
 from .agent import DEFAULT_MODEL, Agent, CloudConsentNeeded, normalize_spec
+from .providers import is_cloud_spec
 from .tools import Hooks
 
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "linux-assistant"
@@ -23,13 +27,34 @@ def _now() -> str:
     return datetime.datetime.now().isoformat(timespec="seconds")
 
 
-def default_model() -> str:
-    """The model picked last, so new chats start with it."""
+def load_settings() -> dict:
     try:
         data = json.loads(SETTINGS.read_text())
     except (OSError, ValueError):
-        return DEFAULT_MODEL
-    model = data.get("model") if isinstance(data, dict) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_setting(key: str, value) -> None:
+    """Change one setting, keeping the others."""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        _atomic_write(SETTINGS, json.dumps({**load_settings(), key: value}))
+    except OSError:
+        pass
+
+
+RETENTION_CHOICES = (0, 30, 90, 180, 365)     # days; 0 keeps chats forever
+
+
+def retention_days() -> int:
+    days = load_settings().get("retention_days", 0)
+    return days if days in RETENTION_CHOICES else 0
+
+
+def default_model() -> str:
+    """The model picked last, so new chats start with it."""
+    model = load_settings().get("model")
     return model if isinstance(model, str) and model else DEFAULT_MODEL
 
 
@@ -49,11 +74,7 @@ def _atomic_write(path: Path, data: str) -> None:
 
 
 def remember_model(spec: str) -> None:
-    try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        _atomic_write(SETTINGS, json.dumps({"model": spec}))
-    except OSError:
-        pass
+    save_setting("model", spec)
 
 
 ON_DISK = "_on_disk"   # in-memory only: this chat dict was read from or written to disk
@@ -81,6 +102,8 @@ def check_chat(chat, chat_id: str | None = None) -> dict:
             raise ValueError(f"chat file has an invalid {k}")
     if not isinstance(chat.get("rev", 0), int) or not isinstance(chat.get("state", {}), dict):
         raise ValueError("chat file is damaged")
+    if not isinstance(chat.get("pinned", False), bool):
+        raise ValueError("chat file has an invalid pinned flag")
     transcript = chat.get("transcript")
     if not isinstance(transcript, list) or not all(
             isinstance(e, dict) and e.get("kind") in TRANSCRIPT_KINDS
@@ -88,7 +111,20 @@ def check_chat(chat, chat_id: str | None = None) -> dict:
                                                            "label", "purpose", "command"))
             for e in transcript):
         raise ValueError("chat file has an invalid transcript")
+    for e in transcript:
+        if "images" in e:
+            if not isinstance(e["images"], list) or len(e["images"]) > imagelib.MAX_IMAGES:
+                raise ValueError("chat file has invalid pictures")
+            for t in e["images"]:
+                imagelib.check_thumb(t)
     return chat
+
+
+def _chat_text(chat: dict) -> str:
+    """What a search looks through: the title and the messages (not tool output)."""
+    parts = [chat.get("title", "")]
+    parts += [e.get("text", "") for e in chat.get("transcript", []) if e.get("kind") in ("user", "reply")]
+    return "\n".join(parts)
 
 
 class ChatStore:
@@ -96,6 +132,9 @@ class ChatStore:
 
     def __init__(self, root: Path = CHAT_DIR):
         self.root = Path(root)
+        # path -> (mtime_ns, size, list item, search text): only changed files are read again,
+        # so the list stays quick however many chats pile up.
+        self._cache: dict = {}
 
     def _path(self, chat_id: str) -> Path:
         if not ID_RE.match(chat_id or ""):   # ids come from the browser: no path tricks
@@ -124,18 +163,82 @@ class ChatStore:
         except FileNotFoundError:
             return None
 
-    def list(self, limit: int = 200) -> list[dict]:
-        items = []
+    def _entries(self) -> list[tuple[dict, str]]:
+        out, seen = [], set()
         for p in self.root.glob("*.json"):
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            seen.add(p)
+            hit = self._cache.get(p)
+            if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+                out.append((hit[2], hit[3]))
+                continue
             try:
                 chat = check_chat(json.loads(p.read_text()), p.stem)
             except (OSError, ValueError):
                 continue
             item = {k: chat.get(k) for k in ("id", "title", "created", "updated", "model", "model_label")}
             item["model"] = item["model"] or chat.get("backend")   # chats saved before model picking
-            items.append(item)
+            item["pinned"] = bool(chat.get("pinned"))
+            text = _chat_text(chat)
+            self._cache[p] = (st.st_mtime_ns, st.st_size, item, text)
+            out.append((item, text))
+        for p in set(self._cache) - seen:
+            del self._cache[p]
+        return out
+
+    def list(self, limit: int = 5000) -> list[dict]:
+        items = [dict(i) for i, _ in self._entries()]
         items.sort(key=lambda c: c.get("updated") or "", reverse=True)
         return items[:limit]
+
+    def search(self, query: str, limit: int = 100) -> list[dict]:
+        """Chats whose title or messages contain every word of the query: [{"id", "snippet"}]."""
+        words = [w for w in query.lower().split() if w][:8]
+        if not words:
+            return []
+        hits = []
+        for item, text in self._entries():
+            low = text.lower()
+            if all(w in low for w in words):
+                at = low.find(words[0])
+                start = max(0, at - 40)
+                if start:                       # begin at a word, not in the middle of one
+                    space = text.find(" ", start, at)
+                    start = space + 1 if space != -1 else at
+                snippet = ("…" if start else "") + " ".join(text[start:at + 80].split())
+                hits.append({"id": item["id"], "snippet": snippet[:140], "updated": item.get("updated") or ""})
+        hits.sort(key=lambda h: h["updated"], reverse=True)
+        return [{"id": h["id"], "snippet": h["snippet"]} for h in hits[:limit]]
+
+    def update_meta(self, chat_id: str, title: str | None = None, pinned: bool | None = None) -> None:
+        """Rename or pin a saved chat without moving it in the list."""
+        path = self._path(chat_id)
+        with self._locked():
+            chat = self._read(path)
+            if chat is None:
+                raise ChatDeleted(chat_id)
+            check_chat(chat, chat_id)
+            if title is not None:
+                chat["title"] = title
+            if pinned is not None:
+                chat["pinned"] = pinned
+            chat["rev"] = chat.get("rev", 0) + 1
+            _atomic_write(path, json.dumps(chat))
+
+    def prune(self, days: int, keep: str | None = None) -> int:
+        """Delete chats not touched for more than `days` days. Pinned chats, and `keep` (the open
+        chat), always stay. Returns how many were deleted."""
+        if days <= 0:
+            return 0
+        cutoff = (datetime.datetime.now() - datetime.timedelta(days=days)).isoformat(timespec="seconds")
+        old = [i["id"] for i, _ in self._entries()
+               if not i.get("pinned") and i["id"] != keep and (i.get("updated") or "") < cutoff]
+        for chat_id in old:
+            self.delete(chat_id)
+        return len(old)
 
     def load(self, chat_id: str) -> dict:
         try:
@@ -209,7 +312,8 @@ class Session:
                 self._record({"kind": kind, "text": payload.get("text", "")})
             base.event(kind, payload)
 
-        return Hooks(approve=approve, event=event)
+        # The sudo password goes straight through: never recorded in the chat.
+        return Hooks(approve=approve, event=event, password=base.password, privacy=base.privacy)
 
     def _save(self) -> None:
         if not any(e["kind"] == "user" for e in self.chat["transcript"]):
@@ -238,14 +342,22 @@ class Session:
                                                "this conversation was saved as a copy so neither "
                                                "loses any turns."})
 
-    def ask(self, text: str) -> str:
+    def ask(self, text: str, images: list | None = None, thumbs: list | None = None) -> str:
         if self.agent.is_cloud() and self.agent.local_only_results():
             raise CloudConsentNeeded(self.agent.cloud_summary())
+        images = [imagelib.check(p) for p in images or []][:imagelib.MAX_IMAGES]
+        if images and not self.agent.backend_sees_images():
+            from .agent import ImagesUnsupported
+            raise ImagesUnsupported(self.agent.backend.label())
         if not self.chat["title"]:
-            self.chat["title"] = text if len(text) <= 60 else text[:57] + "…"
-        self._record({"kind": "user", "text": text})
+            title = text or ("Picture" if images else "")
+            self.chat["title"] = title if len(title) <= 60 else title[:57] + "…"
+        entry = {"kind": "user", "text": text}
+        if images:
+            entry["images"] = [imagelib.check_thumb(t) for t in (thumbs or [])][:len(images)]
+        self._record(entry)
         try:
-            reply = self.agent.ask(text)
+            reply = self.agent.ask(text, images or None)
         except Exception as e:
             self._record({"kind": "error", "text": f"{type(e).__name__}: {e}"})
             self._save()
@@ -267,7 +379,7 @@ class Session:
         consent="send" sends the whole conversation, consent="fresh" starts a new cloud chat and
         leaves this one as it is. Without consent, raises CloudConsentNeeded."""
         spec = normalize_spec(spec)
-        pending = spec.startswith("claude:") and bool(self.agent.local_only_results())
+        pending = is_cloud_spec(spec) and bool(self.agent.local_only_results())
         if spec == self.agent.backend.spec and not (pending and consent):
             return self.agent.backend.label()
         if pending:
@@ -303,3 +415,20 @@ class Session:
         self.store.delete(chat_id)
         if self.chat["id"] == chat_id:
             self.new()
+
+    def update_meta(self, chat_id: str, title: str | None = None, pinned: bool | None = None) -> None:
+        if title is not None:
+            title = " ".join(str(title).split())[:80]
+            if not title:
+                raise ValueError("the name can't be empty")
+        if chat_id == self.chat["id"]:
+            # The open chat: change it here too, so its next save doesn't look like a conflict.
+            if title is not None:
+                self.chat["title"] = title
+            if pinned is not None:
+                self.chat["pinned"] = bool(pinned)
+            if not self.chat.get(ON_DISK) or self.chat.get("unsaved"):
+                return          # not saved yet: the change goes in with its first save
+        self.store.update_meta(chat_id, title=title, pinned=None if pinned is None else bool(pinned))
+        if chat_id == self.chat["id"]:
+            self.chat["rev"] += 1
