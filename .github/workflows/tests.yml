@@ -40,4 +40,5 @@ jobs:
       - name: Install and test as a normal user
         run: |
           chown -R tester "$GITHUB_WORKSPACE"
-          sudo -u tester bash -c 'cd "$GITHUB_WORKSPACE" && ./install.sh --no-launcher && .venv/bin/python -m unittest discover -s tests'
+          # Expand the path here: sudo clears the environment on some distributions.
+          sudo -u tester bash -c "cd '$GITHUB_WORKSPACE' && ./install.sh --no-launcher --no-setup && .venv/bin/python -m unittest discover -s tests"

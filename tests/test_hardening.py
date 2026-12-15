@@ -1744,8 +1744,12 @@ class OtherDistros(TmpCase):
         def ask(c):
             with mock.patch.object(safety, "trusted_executable", side_effect=lambda p: "/usr/bin/" + p):
                 return safety.read_only_reason(c, cwd=self.dir)
-        for c in ["rpm -qa", "rpm -qi bash", "rpm -qf /usr/bin/ls", "rpm -q --whatprovides sh",
-                  "pacman -Q", "pacman -Qi bash", "pacman -Qdt", "pacman -Qo /usr/bin/ls"]:
+        # A file of our own: system files such as /usr/bin/ls have extra hard links on some
+        # systems (e.g. GitHub's Ubuntu runners), which rightly makes the check ask.
+        tool = self.dir / "tool"
+        tool.write_text("x")
+        for c in ["rpm -qa", "rpm -qi bash", f"rpm -qf {tool}", "rpm -q --whatprovides sh",
+                  "pacman -Q", "pacman -Qi bash", "pacman -Qdt", f"pacman -Qo {tool}"]:
             with self.subTest(c=c):
                 self.assertIsNone(ask(c), c)
         for c in ["rpm -i x.rpm", "rpm -Uvh x.rpm", "rpm -e bash", "rpm --import key",
